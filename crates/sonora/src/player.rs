@@ -1914,6 +1914,20 @@ impl SonoraApp {
         }
     }
 
+    /// The current row played out and nothing playable follows. The
+    /// engine still holds that spent source, so resume would unpause
+    /// silence. A mid-track pause never sets `ended_handled`, and a row
+    /// that still has a successor has already advanced.
+    fn finished_row_needs_restart(&self) -> bool {
+        if self.next_playable(1).is_some() {
+            return false;
+        }
+        let Some(id) = self.current_id() else {
+            return false;
+        };
+        self.player.ended_handled.as_deref() == Some(id.as_str())
+    }
+
     pub fn on_play_pause(&mut self, ctx: &egui::Context) {
         if self.jam_guest_control(shell::jam::JamAction::PlayPause) {
             return;
@@ -1931,10 +1945,11 @@ impl SonoraApp {
                 shell::commands::player_pause(&state).await
             });
             self.sync_jam_playback(Some(false), None);
-        } else if !self.player.engine_has_source {
-            // The bar can still show a track after a skip cleared the
+        } else if self.finished_row_needs_restart() || !self.player.engine_has_source {
+            // Spent tail of the queue (a one-song queue included), or a
+            // bar that still shows a track after a skip cleared the
             // engine. Resume only unpauses an empty mixer, so replay the
-            // current row instead.
+            // current row.
             if let Some(i) = self.player.index {
                 self.jump_to(ctx, i);
             } else {
@@ -2816,6 +2831,94 @@ pub(crate) mod tests {
             "play restarts the current row"
         );
         assert!(!app.player.user_paused);
+    }
+
+    /// A one-song queue that plays out stays on that row, and the engine
+    /// still holds the spent source. Play must start it again.
+    #[test]
+    fn play_restarts_a_finished_single_track() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.play_queue(&ctx, vec![entry("s1-solo", "One", "A", 180_000)], 0);
+        ack_load(&mut app);
+        app.on_report(
+            player_report("s1-solo", "One", "A", true, 179_000, 180_000),
+            &ctx,
+        );
+        app.on_report(
+            player_report("s1-solo", "One", "A", false, 180_000, 180_000),
+            &ctx,
+        );
+        assert_eq!(app.player.index, Some(0), "nowhere to advance");
+        assert!(app.player.awaiting.is_none());
+        assert_eq!(app.status, "Queue finished");
+        assert!(
+            app.player.engine_has_source,
+            "the spent source is still held"
+        );
+        app.on_play_pause(&ctx);
+        assert_eq!(app.player.index, Some(0));
+        assert!(
+            app.player.awaiting.is_some(),
+            "play restarts the finished song"
+        );
+        assert!(app.player.ended_handled.is_none());
+    }
+
+    /// Pausing the only song mid-way resumes in place. Play must not
+    /// jump back to the start.
+    #[test]
+    fn play_resumes_a_paused_single_track() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.play_queue(&ctx, vec![entry("s1-pause", "One", "A", 180_000)], 0);
+        ack_load(&mut app);
+        app.on_report(
+            player_report("s1-pause", "One", "A", true, 60_000, 180_000),
+            &ctx,
+        );
+        app.on_play_pause(&ctx);
+        app.on_report(
+            player_report("s1-pause", "One", "A", false, 60_000, 180_000),
+            &ctx,
+        );
+        assert_eq!(app.player.index, Some(0));
+        assert!(app.player.ended_handled.is_none());
+        app.on_play_pause(&ctx);
+        assert!(
+            app.player.awaiting.is_none(),
+            "a mid-track pause resumes in place"
+        );
+        assert!(!app.player.user_paused);
+    }
+
+    /// The last song of a longer queue is the same dead end: play starts
+    /// that song again instead of resuming the spent source.
+    #[test]
+    fn play_restarts_the_last_song_after_the_queue_finishes() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.play_queue(
+            &ctx,
+            vec![
+                entry("s1-last", "One", "A", 180_000),
+                entry("s2-last", "Two", "B", 200_000),
+            ],
+            1,
+        );
+        ack_load(&mut app);
+        app.on_report(
+            player_report("s2-last", "Two", "B", true, 199_000, 200_000),
+            &ctx,
+        );
+        app.on_report(
+            player_report("s2-last", "Two", "B", false, 200_000, 200_000),
+            &ctx,
+        );
+        assert_eq!(app.player.index, Some(1));
+        app.on_play_pause(&ctx);
+        assert_eq!(app.player.index, Some(1));
+        assert!(app.player.awaiting.is_some(), "play restarts the last song");
     }
 
     /// Dead-end collapse: some ends are reported as stopped at ~0 instead

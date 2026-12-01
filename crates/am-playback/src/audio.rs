@@ -1315,7 +1315,28 @@ impl NativeEngine {
         Ok(())
     }
 
+    /// The queued audio for the current track has been consumed.
+    /// `has_source` stays true — the track is still current — but
+    /// unpausing would sit on an empty mixer. A progressive track that
+    /// is between chunklets (`done == false`) is not spent.
+    pub fn source_spent(&self) -> bool {
+        if self.stream_dead() || !self.player.empty() {
+            return false;
+        }
+        let Ok(current) = self.current.lock() else {
+            return false;
+        };
+        match current.as_ref() {
+            Some(Current::File { .. }) => true,
+            Some(Current::Prog(p)) => p.done,
+            None => false,
+        }
+    }
+
     pub fn resume(&self) -> Result<()> {
+        if self.source_spent() {
+            return Err(PlaybackError::Audio("track finished".into()));
+        }
         self.player.play();
         Ok(())
     }
