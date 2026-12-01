@@ -37,6 +37,11 @@ gstreamer-video = "0.25"
 fastrand = "2"
 rfd = "0.15"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# StatusNotifierItem tray (no GTK/libappindicator needed). The blocking
+# API runs on its own D-Bus thread; menu clicks reach the UI via a channel.
+ksni = { version = "0.3", features = ["blocking"] }
+
 [dev-dependencies]
 # Headless UI smoke test: boots the real eframe app in-process and steps
 # it (crates/sonora/src/ui_smoke.rs).

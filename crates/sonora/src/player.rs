@@ -968,6 +968,14 @@ impl SonoraApp {
                     };
                     self.log(line);
                 }
+                // Only audible tracks go into the tray's quick-switch
+                // list: a restored session reports its paused track on
+                // boot, and that is not a "recently played" event.
+                if report.playing {
+                    if let Some(entry) = self.current_entry().cloned() {
+                        self.note_recent_song(&entry);
+                    }
+                }
                 // Top the radio up when a new track lands (old
                 // adoptExternalTrack called maybeFillRadio here).
                 self.maybe_fill_radio(ctx);
