@@ -79,6 +79,13 @@ Settings and the play-session snapshot live in `~/.config/sonora/` on Linux
 (`%APPDATA%\com.xmreur.sonora` on Windows,
 `~/Library/Application Support/com.xmreur.sonora` on macOS).
 
+On Linux, Sonora also shows a system-tray icon (StatusNotifierItem — GNOME
+needs an AppIndicator extension). Left-click restores the window; right-click
+offers play/pause, previous/next, recently played songs and playlists, and
+**Minimize to tray**. Playback keeps running while hidden. Closing the window
+still quits; use the tray menu's **Quit Sonora**. The icon can be disabled in
+Settings → Tray.
+
 `tools/mem.sh` prints the resident memory of a running instance (plus any
 helper processes), which is how the migration off the webview was measured.
 

@@ -1194,8 +1194,12 @@ impl SonoraApp {
         }
         if let Some(detail) = self.catalog.card_play.value.take() {
             let entries = self.track_entries(&detail.tracks);
+            let playable = !entries.is_empty();
             let ctx = ui.ctx().clone();
             self.play_queue(&ctx, entries, 0);
+            if playable {
+                self.note_recent_playlist(&detail.playlist.id, &detail.playlist.name);
+            }
         }
 
         ui.horizontal(|ui| {
@@ -3037,7 +3041,11 @@ impl SonoraApp {
             .min_size(vec2(96.0, 34.0));
             if ui.add(play).clicked() {
                 let entries = self.track_entries(&detail.tracks);
+                let playable = !entries.is_empty();
                 self.play_queue(ui.ctx(), entries, 0);
+                if playable {
+                    self.note_recent_playlist(&playlist.id, &playlist.name);
+                }
             }
             let acts = PlaylistActs {
                 editable,
@@ -4025,6 +4033,24 @@ impl SonoraApp {
                 .color(c::DIM),
             );
         });
+
+        #[cfg(target_os = "linux")]
+        {
+            ui.add_space(12.0);
+            widgets::h3(ui, "Tray");
+            widgets::settings_card(ui, |ui| {
+                ui.checkbox(&mut self.settings.tray_icon, "show tray icon");
+                ui.label(
+                    RichText::new(
+                        "Right-click for play/pause, previous/next, recently played \
+                         songs and playlists, and Minimize to tray. GNOME needs an \
+                         AppIndicator extension; closing the window still quits.",
+                    )
+                    .size(12.0)
+                    .color(c::DIM),
+                );
+            });
+        }
 
         ui.add_space(12.0);
         widgets::h3(ui, "Updates");
