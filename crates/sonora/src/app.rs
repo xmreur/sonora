@@ -478,6 +478,8 @@ pub struct SonoraApp {
     /// Tracked so the native-fullscreen checkbox applies while the overlay
     /// is already open, not only on the next toggle.
     native_fs_on: bool,
+    /// Decoded app icon for the sidebar brand row (loaded on first frame).
+    brand_icon: Option<egui::TextureHandle>,
     pub mut_input: String,
     pub auth_url_input: String,
     /// Seek-bar drag position (0..=1000), shared with the fullscreen bar.
@@ -535,6 +537,7 @@ impl SonoraApp {
             fullscreen: false,
             queue_follow: None,
             native_fs_on: false,
+            brand_icon: None,
             mut_input: String::new(),
             auth_url_input: String::new(),
             seek: 0.0,
@@ -1450,6 +1453,19 @@ impl SonoraApp {
             });
     }
 
+    /// Decode the bundled app icon once and keep it as an egui texture.
+    /// The same PNG is used for the window icon and the tray icon.
+    fn brand_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let img = image::load_from_memory(include_bytes!("../icons/128x128.png")).ok()?;
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            rgba.as_raw(),
+        );
+        Some(ctx.load_texture("sonora-brand", image, egui::TextureOptions::default()))
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let screen_w = ui.ctx().content_rect().width();
         let side_w = if screen_w < 860.0 {
@@ -1463,13 +1479,22 @@ impl SonoraApp {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(c::PANEL).inner_margin(14.0))
             .show(ui, |ui| {
-                // brand
+                // brand — the real app mark, not a generic music glyph.
+                if self.brand_icon.is_none() {
+                    self.brand_icon = Self::brand_icon(ui.ctx());
+                }
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("♪")
-                            .font(fonts::strong_font(20.0))
-                            .color(c::ACCENT),
-                    );
+                    if let Some(icon) = &self.brand_icon {
+                        ui.add(egui::Image::from_texture(icon).max_size(vec2(22.0, 22.0)));
+                    } else {
+                        // The bundled icon is always present; keep a
+                        // cheap fallback rather than panicking the UI.
+                        ui.label(
+                            RichText::new("♪")
+                                .font(fonts::strong_font(20.0))
+                                .color(c::ACCENT),
+                        );
+                    }
                     ui.label(
                         RichText::new("Sonora")
                             .font(fonts::strong_font(20.0))
@@ -2221,7 +2246,7 @@ fn section_line(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImBg, Settings};
+    use super::{ImBg, Settings, SonoraApp};
 
     #[test]
     fn omitted_update_fields_keep_auto_check_on() {
@@ -2235,6 +2260,13 @@ mod tests {
         assert_eq!(Settings::default().home_storefront, "");
         let pinned: Settings = serde_json::from_str(r#"{"home_storefront":"jp"}"#).unwrap();
         assert_eq!(pinned.home_storefront, "jp");
+    }
+
+    #[test]
+    fn sidebar_brand_icon_decodes_the_bundled_png() {
+        let ctx = egui::Context::default();
+        let icon = SonoraApp::brand_icon(&ctx).expect("bundled icon decodes");
+        assert_eq!(icon.size(), [128, 128]);
     }
 
     #[test]
