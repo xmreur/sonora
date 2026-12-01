@@ -5,7 +5,9 @@
 //! Applying an update (`install_and_restart`) replaces the running
 //! binary. On Unix the relaunch helper sleeps long enough for this
 //! process to quit on its own; there is no single-instance lock. On
-//! Windows the helper waits until this process has exited.
+//! Windows the portable helper waits until this process has exited,
+//! then replaces the files. The NSIS installer is a separate elevated
+//! process and closes this one itself once the new files are in place.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -657,13 +659,12 @@ fn work_dir() -> Result<PathBuf, String> {
 }
 
 /// Replace the running install with `package` (the verified download) and
-/// start it again. Unix and the Windows portable helper do not return.
-/// The NSIS installer is launched and this returns; the installer closes
-/// this process while copying files, then starts Sonora if that box is
+/// start it again. Unix, macOS, and the Windows portable helper stage the
+/// new files (or spawn a helper that will) and return, so the caller can
+/// leave the UI thread before the process ends. The NSIS installer is
+/// launched elevated and this returns; the installer closes this process
+/// after the new files are in place, then starts Sonora if that box is
 /// checked.
-/// start it again. On Windows this does not return. On Unix the helper is
-/// spawned and this returns, so the caller can leave the UI thread before
-/// the process ends.
 pub fn install_and_restart(kind: &InstallKind, package: &Path) -> Result<(), String> {
     match kind {
         InstallKind::AppImage { path } => {
@@ -957,44 +958,125 @@ fn cmd_quote(path: &Path) -> String {
 
 #[cfg(any(windows, test))]
 fn portable_install_body(source: &Path, target: &Path, exe: &Path) -> String {
-    // `if errorlevel 8` is ">= 8". robocopy uses 0–7 for success.
+    // Rename the running image aside first: Windows will not overwrite a
+    // mapped exe, but it will rename one. `if errorlevel 8` is ">= 8".
+    // robocopy uses 0–7 for success, including "files copied" (1).
+    // Append `.old` to the path string. `Path::with_file_name` only splits
+    // on the host separator, so a Windows path in a Linux test would lose
+    // its directory.
+    let old = PathBuf::from(format!("{}.old", exe.display()));
     format!(
-        "robocopy {source} {target} /E /NFL /NDL /NJH /NJS /nc /ns /np\r\n\
-         if errorlevel 8 exit /b 8\r\n\
-         start \"\" {exe}\r\n",
+        "if exist {old} del /f /q {old}\r\n\
+         if exist {exe} ren {exe} sonora.exe.old\r\n\
+         robocopy {source} {target} /E /IS /R:3 /W:1 /NFL /NDL /NJH /NJS /nc /ns /np\r\n\
+         if errorlevel 8 goto restore\r\n\
+         if not exist {exe} goto restore\r\n\
+         del /f /q {old}\r\n\
+         start \"\" {exe}\r\n\
+         goto done\r\n\
+         :restore\r\n\
+         if exist {old} ren {old} sonora.exe\r\n\
+         exit /b 8\r\n\
+         :done\r\n",
         source = cmd_quote(source),
         target = cmd_quote(target),
         exe = cmd_quote(exe),
+        old = cmd_quote(&old),
     )
 }
 
 #[cfg(any(windows, test))]
 fn windows_wrapper_script(pid: u32, body: &str) -> String {
+    // `goto` stays outside parentheses. A `goto` inside `( )` makes cmd
+    // drop the rest of the script, so the copy never runs.
     format!(
         "@echo off\r\n\
          chcp 65001 >nul\r\n\
          :wait\r\n\
          tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
-         if not errorlevel 1 (\r\n\
-           timeout /t 1 /nobreak >nul <nul\r\n\
-           goto wait\r\n\
-         )\r\n\
+         if errorlevel 1 goto copy\r\n\
+         timeout /t 1 /nobreak >nul <nul\r\n\
+         goto wait\r\n\
+         :copy\r\n\
          {body}\
          (goto) 2>nul & del \"%~f0\"\r\n"
     )
 }
 
-/// Launch the NSIS wizard and keep running. The installer closes this
-/// process at the start of the copy, then the finish page can start the
-/// new build. A silent `/S` wait-then-relaunch cannot show the shortcut
-/// and run checkboxes, and it cannot replace `sonora.exe` while we hold
-/// the file.
+/// `/INSTDIR=` for the NSIS wizard. Quotes survive `GetOptions`.
+#[cfg(any(windows, test))]
+fn nsis_parameters_for(exe: &Path) -> Result<String, String> {
+    // `exe_dir` splits on `\` so a Windows path can be checked from a
+    // Linux test. A bare filename has no directory.
+    let dir = exe_dir(exe);
+    if dir.as_os_str().is_empty() || dir == exe {
+        return Err("executable has no directory".into());
+    }
+    let text = dir.display().to_string().replace('"', "");
+    Ok(format!("/INSTDIR=\"{text}\""))
+}
+
+/// Launch the NSIS wizard and keep running. `ShellExecuteW` honors
+/// `requireAdministrator` (a `CreateProcess` spawn does not, so a normal
+/// user never sees UAC). The elevated installer is not a child of this
+/// process. It closes Sonora once the new files are in place; the finish
+/// page can start the new build. A silent `/S` wait-then-relaunch cannot
+/// show the shortcut and run checkboxes.
 #[cfg(windows)]
-fn install_nsis(package: &Path, _exe: &Path) -> Result<(), String> {
-    std::process::Command::new(package)
-        .spawn()
-        .map_err(|e| format!("could not start the installer: {e}"))?;
-    Ok(())
+fn install_nsis(package: &Path, exe: &Path) -> Result<(), String> {
+    let params = nsis_parameters_for(exe)?;
+    shell_execute(package, &params)
+}
+
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+/// `ShellExecuteW` returns a value greater than 32 on success.
+#[cfg(windows)]
+fn shell_execute(file: &Path, params: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let verb = if is_elevated() { "open" } else { "runas" };
+    let verb = wide(std::ffi::OsStr::new(verb));
+    let file = wide(file.as_os_str());
+    let params = wide(std::ffi::OsStr::new(params));
+    // SW_SHOWNORMAL = 1. The return is an HINSTANCE-sized code, not a
+    // pointer we dereference.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else if rc == 5 {
+        Err("the installer was not allowed to run".into())
+    } else {
+        Err(format!("could not start the installer (ShellExecute {rc})"))
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn IsUserAnAdmin() -> i32;
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        verb: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
 }
 
 #[cfg(not(windows))]
@@ -1047,9 +1129,32 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `cmd /S /C` strips one pair of quotes and then runs the script.
+/// Without `/S`, a temp path that contains spaces (a normal Windows
+/// username) is split and the helper never runs.
+#[cfg(any(windows, test))]
+fn windows_helper_args(script: &Path) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    vec![
+        OsString::from("/D"),
+        OsString::from("/S"),
+        OsString::from("/C"),
+        script.as_os_str().to_os_string(),
+    ]
+}
+
+/// `DETACHED_PROCESS | CREATE_NO_WINDOW`. `CREATE_BREAKAWAY_FROM_JOB` is
+/// not set: CreateProcess fails with access denied when this process is
+/// in a job that does not allow breakaway, and the copy would never start.
+#[cfg(any(windows, test))]
+fn windows_helper_creation_flags() -> u32 {
+    0x0000_0008 | 0x0800_0000
+}
+
 /// Wait until this process exits, then run `body` and delete the script.
-/// `CREATE_NO_WINDOW` keeps the helper off the taskbar. The process exits
-/// after the helper is spawned so the wait loop can observe it dying.
+/// The helper is detached so quitting this process does not kill it.
+/// The UI thread exits afterwards; `process::exit` from this worker
+/// panics while glutin still holds the display.
 #[cfg(windows)]
 fn spawn_windows_wrapper(body: &str) -> Result<(), String> {
     use std::io::Write;
@@ -1060,15 +1165,14 @@ fn spawn_windows_wrapper(body: &str) -> Result<(), String> {
     let mut file = std::fs::File::create(&script).map_err(|e| e.to_string())?;
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(file);
-    // 0x08000000 = CREATE_NO_WINDOW
-    std::process::Command::new("cmd.exe")
-        .arg("/D")
-        .arg("/C")
-        .arg(&script)
-        .creation_flags(0x0800_0000)
+    let mut cmd = std::process::Command::new("cmd.exe");
+    for arg in windows_helper_args(&script) {
+        cmd.arg(arg);
+    }
+    cmd.creation_flags(windows_helper_creation_flags())
         .spawn()
         .map_err(|e| e.to_string())?;
-    std::process::exit(0);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1740,9 +1844,14 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\tSonora-Setup-1
     fn sim_windows_wrapper_waits_then_copies_the_portable_build() {
         let script = windows_wrapper_script(4242, "echo portable\r\n");
         assert!(script.contains("tasklist /FI \"PID eq 4242\""));
-        assert!(script.contains("if not errorlevel 1"));
+        assert!(script.contains("if errorlevel 1 goto copy"));
         assert!(script.contains("timeout /t 1 /nobreak >nul <nul"));
-        assert!(script.contains("echo portable\r\n"));
+        assert!(script.contains("goto wait"));
+        assert!(
+            !script.contains("if not errorlevel 1 ("),
+            "goto inside parentheses drops the rest of the script"
+        );
+        assert!(script.contains(":copy\r\necho portable\r\n"));
         assert!(script.contains("(goto) 2>nul & del \"%~f0\""));
         assert!(!script.contains("/S"));
 
@@ -1751,10 +1860,53 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\tSonora-Setup-1
             Path::new(r"D:\apps\Sonora"),
             Path::new(r"D:\apps\Sonora\sonora.exe"),
         );
-        assert!(body.contains("robocopy \"D:\\stage\\inner\" \"D:\\apps\\Sonora\""));
-        assert!(body.contains("if errorlevel 8 exit /b 8"));
-        assert!(body.contains("start \"\" \"D:\\apps\\Sonora\\sonora.exe\""));
+        assert!(body.contains(
+            "if exist \"D:\\apps\\Sonora\\sonora.exe\" ren \"D:\\apps\\Sonora\\sonora.exe\" sonora.exe.old"
+        ));
+        assert!(
+            body.contains("robocopy \"D:\\stage\\inner\" \"D:\\apps\\Sonora\" /E /IS /R:3 /W:1")
+        );
+        assert!(body.contains("if errorlevel 8 goto restore"));
+        assert!(body.contains("if not exist \"D:\\apps\\Sonora\\sonora.exe\" goto restore"));
+        let start_at = body
+            .find("start \"\" \"D:\\apps\\Sonora\\sonora.exe\"")
+            .unwrap();
+        let copy_at = body.find("robocopy ").unwrap();
+        assert!(copy_at < start_at, "start runs only after robocopy");
+        assert!(body.contains(
+            "if exist \"D:\\apps\\Sonora\\sonora.exe.old\" ren \"D:\\apps\\Sonora\\sonora.exe.old\" sonora.exe"
+        ));
         assert!(!body.contains("/S"));
+
+        let params = nsis_parameters_for(Path::new(r"C:\Program Files\Sonora\sonora.exe")).unwrap();
+        assert_eq!(params, r#"/INSTDIR="C:\Program Files\Sonora""#);
+        assert!(!params.contains("/S"));
+        let no_dir = nsis_parameters_for(Path::new("sonora.exe")).unwrap_err();
+        assert!(no_dir.contains("directory"), "{no_dir}");
+
+        let helper = windows_helper_args(Path::new(
+            r"C:\Users\A B\AppData\Local\Temp\sonora-update\sonora-update.cmd",
+        ));
+        assert_eq!(
+            helper
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec![
+                "/D".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                r"C:\Users\A B\AppData\Local\Temp\sonora-update\sonora-update.cmd".to_string(),
+            ]
+        );
+        let flags = windows_helper_creation_flags();
+        assert_eq!(flags & 0x0000_0008, 0x0000_0008, "detached");
+        assert_eq!(flags & 0x0800_0000, 0x0800_0000, "no window");
+        assert_eq!(
+            flags & 0x0100_0000,
+            0,
+            "breakaway-from-job makes CreateProcess fail inside a job"
+        );
     }
 
     #[cfg(unix)]

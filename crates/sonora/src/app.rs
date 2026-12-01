@@ -389,6 +389,10 @@ enum UpdatePhase {
     Idle,
     Downloading,
     Installing,
+    /// NSIS wizard is open. This process stays up until the installer
+    /// has replaced the files and kills it. Not `Idle`, so a second
+    /// "Update" cannot start another installer.
+    InstallerOpen,
 }
 
 /// In-app update: one check slot, the release it found, and the download
@@ -1521,11 +1525,23 @@ impl SonoraApp {
 
         if self.update.phase == UpdatePhase::Installing {
             if self.update.apply.value.take().is_some() {
-                // The helper is already waiting. Close on this thread so
-                // glutin can unbind EGL while the display still exists;
-                // `process::exit` from the install task panics with
-                // "EGL Api couldn't be bound anymore."
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if matches!(
+                    self.update.install,
+                    shell::updater::InstallKind::WindowsNsis { .. }
+                ) {
+                    // Spawned means the wizard is open, not that the new
+                    // exe is in place. Closing here quits before the copy
+                    // and the finish page then starts the old binary.
+                    self.update.phase = UpdatePhase::InstallerOpen;
+                    self.update.status =
+                        "Installer opened. Sonora will close when the new files are copied.".into();
+                } else {
+                    // The helper is already waiting. Close on this thread so
+                    // glutin can unbind EGL while the display still exists;
+                    // `process::exit` from the install task panics with
+                    // "EGL Api couldn't be bound anymore."
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             } else if let Some(err) = self.update.apply.error.take() {
                 self.update.phase = UpdatePhase::Idle;
                 self.update.status = err.clone();
@@ -1643,6 +1659,10 @@ impl SonoraApp {
                         None => "Downloading…".to_string(),
                     },
                     UpdatePhase::Installing => "Installing…".to_string(),
+                    UpdatePhase::InstallerOpen => {
+                        "Installer opened. Sonora will close when the new files are copied."
+                            .to_string()
+                    }
                     UpdatePhase::Idle => format!("Sonora {tag} is available."),
                 };
                 ui.label(RichText::new(title).strong().size(14.0).color(c::ACCENT2));
@@ -1666,7 +1686,7 @@ impl SonoraApp {
                             self.update.cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    UpdatePhase::Installing => {}
+                    UpdatePhase::Installing | UpdatePhase::InstallerOpen => {}
                     UpdatePhase::Idle if can_apply => {
                         if ui.button("Update").clicked() {
                             self.begin_update(&ctx);
