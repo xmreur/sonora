@@ -2356,6 +2356,9 @@ pub(crate) mod tests {
         if let Some(path) = store::session_path() {
             let _ = std::fs::remove_file(path);
         }
+        if let Some(path) = store::search_history_path() {
+            let _ = std::fs::remove_file(path);
+        }
         let mut app = SonoraApp::new(Backend::new_headless());
         app.settings.infinite = false;
         app.settings.loop_one = false;
@@ -3322,5 +3325,63 @@ pub(crate) mod tests {
         assert_eq!(app.player.queue.len(), 1);
         assert_eq!(app.player.queue[0].item.id, "mine");
         assert_eq!(app.player.index, Some(0));
+    }
+
+    #[test]
+    fn search_history_records_queries_and_played_search_results() {
+        let mut app = test_app();
+        app.search_input = "  blond  ".into();
+        app.run_search();
+        assert_eq!(app.search_term, "blond");
+        assert_eq!(app.search_history.len(), 1);
+        app.search_input = "Blond".into();
+        app.run_search();
+        assert_eq!(
+            app.search_history.len(),
+            1,
+            "repeating a query does not duplicate it"
+        );
+
+        let track = Track {
+            id: "s1".into(),
+            title: "Nights".into(),
+            artist: "Frank Ocean".into(),
+            album: "Blonde".into(),
+            ..Track::default()
+        };
+        app.view = crate::app::View::Browse;
+        app.remember_search_play(&track);
+        assert_eq!(
+            app.search_history.len(),
+            1,
+            "a play outside search is not a search result"
+        );
+        app.view = crate::app::View::Search;
+        app.remember_search_play(&track);
+        assert_eq!(app.search_history.len(), 2);
+        assert!(matches!(
+            &app.search_history[0],
+            crate::store::SearchHistoryItem::Played { id, .. } if id == "s1"
+        ));
+
+        let ctx = egui::Context::default();
+        let item = app.search_history[0].clone();
+        app.apply_search_history(&ctx, crate::app::SearchHistAct::Play(item));
+        assert_eq!(app.player.queue.len(), 1);
+        assert_eq!(app.player.queue[0].item.id, "s1");
+        assert_eq!(app.player.index, Some(0));
+
+        let key = crate::store::search_history_key(&app.search_history[1]);
+        app.apply_search_history(&ctx, crate::app::SearchHistAct::Remove(key));
+        assert_eq!(app.search_history.len(), 1);
+        app.apply_search_history(&ctx, crate::app::SearchHistAct::Clear);
+        assert!(app.search_history.is_empty());
+        let empty = Track::default();
+        app.view = crate::app::View::Search;
+        app.remember_search_play(&empty);
+        assert!(
+            app.search_history.is_empty(),
+            "a song with no id is ignored"
+        );
     }
 }
