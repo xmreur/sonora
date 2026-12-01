@@ -250,10 +250,12 @@ pub fn push_recent_playlist(recent: &mut Recent, playlist: RecentPlaylist) -> bo
 }
 
 // ---------------------------------------------------------------------------
-// Search history: queries the user ran, and songs they played from results.
+// Search history: songs played from search results.
+// `Query` stays so files from older builds still parse. Those rows are
+// dropped on load and are not shown.
 // ---------------------------------------------------------------------------
 
-/// How many searches and played results the search field remembers.
+/// How many played search results the search field remembers.
 pub const SEARCH_HISTORY_MAX: usize = 20;
 
 /// One row in the search field's recent list. A query and a played song
@@ -275,6 +277,10 @@ pub enum SearchHistoryItem {
         duration_ms: Option<u64>,
         #[serde(default)]
         art: Option<String>,
+        /// Kept so a replay carries the same radio affinity as the
+        /// original search row. Not drawn in the popup.
+        #[serde(default)]
+        genres: Vec<String>,
     },
 }
 
@@ -295,7 +301,14 @@ pub fn load_search_history() -> Vec<SearchHistoryItem> {
         return Vec::new();
     };
     match serde_json::from_str::<SearchHistoryFile>(&text) {
-        Ok(file) if file.v == 1 => file.items,
+        Ok(file) if file.v == 1 => file
+            .items
+            .into_iter()
+            .filter(|item| match item {
+                SearchHistoryItem::Played { id, .. } => !id.is_empty(),
+                SearchHistoryItem::Query { .. } => false,
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -385,6 +398,7 @@ impl SearchHistoryItem {
             album,
             duration_ms,
             art,
+            genres,
         } = self
         else {
             return None;
@@ -403,7 +417,7 @@ impl SearchHistoryItem {
             art: art.clone(),
             duration_ms: *duration_ms,
             album: (!album.is_empty()).then(|| album.clone()),
-            genres: Vec::new(),
+            genres: genres.clone(),
             jam_uid: 0,
             added_by: String::new(),
             added_by_id: String::new(),
@@ -484,6 +498,7 @@ mod tests {
             album: album.to_owned(),
             duration_ms: Some(180_000),
             art: None,
+            genres: vec!["R&B".to_owned()],
         }
     }
 
@@ -549,6 +564,7 @@ mod tests {
         assert_eq!(entry.item.title.as_deref(), Some("Nights"));
         assert_eq!(entry.album.as_deref(), Some("Blonde"));
         assert_eq!(entry.duration_ms, Some(180_000));
+        assert_eq!(entry.genres, ["R&B"]);
         assert!(query("Nights").played_mirror().is_none());
         assert!(played("", "Nights", "", "").played_mirror().is_none());
     }
