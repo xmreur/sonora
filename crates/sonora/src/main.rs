@@ -28,7 +28,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             sonora::theme::apply(&cc.egui_ctx);
-            Ok(Box::new(sonora::app::SonoraApp::new(backend)))
+            let mut app = sonora::app::SonoraApp::new(backend);
+            app.init_tray(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

@@ -150,3 +150,161 @@ pub fn save_session(session: &Session) {
     }
     let _ = std::fs::write(path, json);
 }
+
+// ---------------------------------------------------------------------------
+// Recently played (tray quick-switch menus).
+// ---------------------------------------------------------------------------
+
+/// How many songs/playlists the tray menus show (and we remember).
+pub const RECENT_MAX: usize = 6;
+
+/// A playlist offered in the tray's "Recent playlists" submenu. Only the
+/// id and display name are stored: playback re-fetches the track list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RecentPlaylist {
+    pub id: String,
+    pub name: String,
+}
+
+/// Persisted quick-switch history. Songs reuse [`SessionEntry`] so a
+/// replay can rebuild a `MirrorEntry` without any network metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recent {
+    pub v: u32,
+    #[serde(default)]
+    pub songs: Vec<SessionEntry>,
+    #[serde(default)]
+    pub playlists: Vec<RecentPlaylist>,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self {
+            v: 1,
+            songs: Vec::new(),
+            playlists: Vec::new(),
+        }
+    }
+}
+
+pub fn recent_path() -> Option<PathBuf> {
+    shell::paths::app_config_dir().map(|d| d.join("ui-recent.json"))
+}
+
+/// Load the quick-switch history, falling back to empty on a missing or
+/// corrupt file (same policy as settings/session).
+pub fn load_recent() -> Recent {
+    let Some(text) = recent_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return Recent::default();
+    };
+    match serde_json::from_str::<Recent>(&text) {
+        Ok(recent) if recent.v == 1 => recent,
+        _ => Recent::default(),
+    }
+}
+
+pub fn save_recent(recent: &Recent) {
+    let Ok(json) = serde_json::to_string(recent) else {
+        return;
+    };
+    let Some(path) = recent_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, json);
+}
+
+/// Move an id to the front of a capped MRU list. Returns `true` only when
+/// the order actually changed, so callers can avoid a needless disk write.
+fn push_unique<T, F>(list: &mut Vec<T>, item: T, id: F, cap: usize) -> bool
+where
+    F: Fn(&T) -> &str,
+{
+    let before: Vec<String> = list.iter().map(|x| id(x).to_owned()).collect();
+    let key = id(&item).to_owned();
+    list.retain(|x| id(x) != key);
+    list.insert(0, item);
+    list.truncate(cap);
+    let after: Vec<String> = list.iter().map(|x| id(x).to_owned()).collect();
+    before != after
+}
+
+/// Remember a played track. Returns `true` if the file should be saved.
+pub fn push_recent_song(recent: &mut Recent, song: SessionEntry) -> bool {
+    if song.id.is_empty() {
+        return false;
+    }
+    push_unique(&mut recent.songs, song, |e| &e.id, RECENT_MAX)
+}
+
+/// Remember a playlist the user started playing. Returns `true` if the
+/// file should be saved.
+pub fn push_recent_playlist(recent: &mut Recent, playlist: RecentPlaylist) -> bool {
+    if playlist.id.is_empty() {
+        return false;
+    }
+    push_unique(&mut recent.playlists, playlist, |p| &p.id, RECENT_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: &str) -> SessionEntry {
+        SessionEntry {
+            id: id.to_owned(),
+            kind: "song".to_owned(),
+            title: Some(id.to_owned()),
+            artist: None,
+            radio: false,
+            art: None,
+            duration_ms: None,
+            album: None,
+            genres: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recent_songs_are_moved_to_front_and_capped() {
+        let mut recent = Recent::default();
+        for i in 0..RECENT_MAX + 2 {
+            assert!(push_recent_song(&mut recent, song(&format!("i.{i}"))));
+        }
+        assert_eq!(recent.songs.len(), RECENT_MAX);
+        assert_eq!(recent.songs[0].id, format!("i.{}", RECENT_MAX + 1));
+        assert!(recent.songs.iter().all(|s| s.id.starts_with("i.")));
+    }
+
+    #[test]
+    fn replaying_a_recent_song_does_not_duplicate_it() {
+        let mut recent = Recent::default();
+        assert!(push_recent_song(&mut recent, song("i.1")));
+        assert!(push_recent_song(&mut recent, song("i.2")));
+        assert!(push_recent_song(&mut recent, song("i.1")));
+        let ids: Vec<_> = recent.songs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["i.1", "i.2"]);
+        // Already at the front: no order change, no disk write.
+        assert!(!push_recent_song(&mut recent, song("i.1")));
+    }
+
+    #[test]
+    fn recent_playlists_dedupe_by_id() {
+        let mut recent = Recent::default();
+        let a = RecentPlaylist {
+            id: "p.1".to_owned(),
+            name: "A".to_owned(),
+        };
+        let b = RecentPlaylist {
+            id: "p.2".to_owned(),
+            name: "B".to_owned(),
+        };
+        assert!(push_recent_playlist(&mut recent, a.clone()));
+        assert!(push_recent_playlist(&mut recent, b));
+        assert!(push_recent_playlist(&mut recent, a));
+        assert_eq!(recent.playlists.len(), 2);
+        assert_eq!(recent.playlists[0].name, "A");
+    }
+}

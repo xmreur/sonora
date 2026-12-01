@@ -19,6 +19,7 @@ pub mod motion;
 pub mod player;
 pub mod store;
 pub mod theme;
+pub mod tray;
 #[cfg(test)]
 mod ui_smoke;
 pub mod views;

@@ -135,6 +135,10 @@ fn default_check_updates() -> bool {
     true
 }
 
+fn default_tray_icon() -> bool {
+    true
+}
+
 /// Container-level default: any field missing from the JSON falls back to
 /// [`Settings::default`] (old settings files stay forward-compatible).
 /// `check_updates` cannot rely on `bool`'s default (`false`): a settings
@@ -196,6 +200,11 @@ pub struct Settings {
     /// Right-hand jam pane. Shares the queue column.
     #[serde(default)]
     pub jam_open: bool,
+    /// Linux StatusNotifierItem tray icon (with media controls, a
+    /// "Minimize to tray" action and quick-switch recents). Older settings
+    /// files get it on by default. Window close still quits.
+    #[serde(default = "default_tray_icon")]
+    pub tray_icon: bool,
     /// Catalog storefront for the homepage charts. Empty means the account's
     /// own storefront (the previous behaviour); a code such as `jp` pins the
     /// charts to that country's catalog. Missing from older settings files.
@@ -234,6 +243,7 @@ impl Default for Settings {
             jam_name: crate::jam::default_jam_name(),
             jam_guests_can_control: false,
             jam_open: false,
+            tray_icon: true,
             home_storefront: String::new(),
         }
     }
@@ -478,6 +488,8 @@ pub struct SonoraApp {
     /// Tracked so the native-fullscreen checkbox applies while the overlay
     /// is already open, not only on the next toggle.
     native_fs_on: bool,
+    /// Decoded app icon for the sidebar brand row (loaded on first frame).
+    brand_icon: Option<egui::TextureHandle>,
     pub mut_input: String,
     pub auth_url_input: String,
     /// Seek-bar drag position (0..=1000), shared with the fullscreen bar.
@@ -500,6 +512,18 @@ pub struct SonoraApp {
     pub motion: crate::motion::MotionUi,
     /// Last JSON written to disk (settings change detection).
     settings_saved: Option<String>,
+    /// Linux tray icon. Disabled by default in tests (no D-Bus).
+    pub tray: crate::tray::Tray,
+    /// Recently played songs/playlists for the tray quick-switch menus.
+    pub recent: crate::store::Recent,
+    /// Dedicated playlist fetch for a tray "recent playlists" click, so
+    /// the open view's data slot is untouched.
+    tray_playlist: Pending<PlaylistDetail>,
+    /// Id behind the in-flight tray playlist fetch (for cleaning up a
+    /// playlist that was deleted or left the library).
+    tray_playlist_id: Option<String>,
+    /// Whether we last asked the window manager to hide the viewport.
+    window_hidden: bool,
     update: UpdateUi,
     pub(crate) library: LibraryUi,
     /// Live jam, if one is running. Idle until Start or Join.
@@ -535,6 +559,7 @@ impl SonoraApp {
             fullscreen: false,
             queue_follow: None,
             native_fs_on: false,
+            brand_icon: None,
             mut_input: String::new(),
             auth_url_input: String::new(),
             seek: 0.0,
@@ -547,6 +572,11 @@ impl SonoraApp {
             fs: crate::immersive::ImmersiveUi::default(),
             motion: crate::motion::MotionUi::new(),
             settings_saved: None,
+            tray: crate::tray::Tray::default(),
+            recent: crate::store::load_recent(),
+            tray_playlist: Pending::default(),
+            tray_playlist_id: None,
+            window_hidden: false,
             update: UpdateUi::new(),
             library: LibraryUi::default(),
             jam: crate::jam::JamUi::default(),
@@ -1450,6 +1480,19 @@ impl SonoraApp {
             });
     }
 
+    /// Decode the bundled app icon once and keep it as an egui texture.
+    /// The same PNG is used for the window icon and the tray icon.
+    fn brand_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let img = image::load_from_memory(include_bytes!("../icons/128x128.png")).ok()?;
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            rgba.as_raw(),
+        );
+        Some(ctx.load_texture("sonora-brand", image, egui::TextureOptions::default()))
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let screen_w = ui.ctx().content_rect().width();
         let side_w = if screen_w < 860.0 {
@@ -1463,13 +1506,22 @@ impl SonoraApp {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(c::PANEL).inner_margin(14.0))
             .show(ui, |ui| {
-                // brand
+                // brand — the real app mark, not a generic music glyph.
+                if self.brand_icon.is_none() {
+                    self.brand_icon = Self::brand_icon(ui.ctx());
+                }
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("♪")
-                            .font(fonts::strong_font(20.0))
-                            .color(c::ACCENT),
-                    );
+                    if let Some(icon) = &self.brand_icon {
+                        ui.add(egui::Image::from_texture(icon).max_size(vec2(22.0, 22.0)));
+                    } else {
+                        // The bundled icon is always present; keep a
+                        // cheap fallback rather than panicking the UI.
+                        ui.label(
+                            RichText::new("♪")
+                                .font(fonts::strong_font(20.0))
+                                .color(c::ACCENT),
+                        );
+                    }
                     ui.label(
                         RichText::new("Sonora")
                             .font(fonts::strong_font(20.0))
@@ -2036,6 +2088,168 @@ impl SonoraApp {
         ctx.request_repaint();
     }
 
+    /// Called once from `main` with the real egui context. Deliberately
+    /// not called by `new`: the headless tests must never touch D-Bus.
+    pub fn init_tray(&mut self, ctx: &egui::Context) {
+        self.tray.start(ctx, self.settings.tray_icon);
+        self.tray.sync(self.tray_snapshot());
+    }
+
+    /// Restore/focus the window from the tray (or after disabling the
+    /// setting while hidden).
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Tray menu contents for this tick. Cheap to build; `Tray::sync`
+    /// skips the cross-thread update when nothing changed.
+    fn tray_snapshot(&self) -> crate::tray::Snapshot {
+        let (title, artist, _album) = self.now_meta();
+        let now_playing = if title.is_empty() {
+            String::new()
+        } else if artist.is_empty() {
+            title
+        } else {
+            format!("{title} — {artist}")
+        };
+        let playing = self.player.report.as_ref().is_some_and(|r| r.playing);
+        let songs = self
+            .recent
+            .songs
+            .iter()
+            .map(|e| {
+                let label = match (&e.title, &e.artist) {
+                    (Some(t), Some(a)) if !a.is_empty() => format!("{t} — {a}"),
+                    (Some(t), _) => t.clone(),
+                    (None, _) => e.id.clone(),
+                };
+                crate::tray::RecentItem {
+                    id: e.id.clone(),
+                    label,
+                }
+            })
+            .collect();
+        let playlists = self
+            .recent
+            .playlists
+            .iter()
+            .map(|p| crate::tray::RecentItem {
+                id: p.id.clone(),
+                label: if p.name.is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.clone()
+                },
+            })
+            .collect();
+        crate::tray::Snapshot {
+            now_playing,
+            playing,
+            hidden: self.window_hidden,
+            songs,
+            playlists,
+        }
+    }
+
+    /// Remember a track that actually started playing. The queue mirror
+    /// carries everything needed to replay it later without a fetch.
+    pub(crate) fn note_recent_song(&mut self, entry: &MirrorEntry) {
+        let song = crate::store::SessionEntry::from(entry);
+        if crate::store::push_recent_song(&mut self.recent, song) {
+            crate::store::save_recent(&self.recent);
+        }
+    }
+
+    /// Remember a playlist the user explicitly started from its page.
+    pub(crate) fn note_recent_playlist(&mut self, id: &str, name: &str) {
+        let item = crate::store::RecentPlaylist {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        if crate::store::push_recent_playlist(&mut self.recent, item) {
+            crate::store::save_recent(&self.recent);
+        }
+    }
+
+    /// One tray menu activation. All the real work happens here on the UI
+    /// thread, reusing the same transport actions as the in-app buttons.
+    fn handle_tray_command(&mut self, ctx: &egui::Context, cmd: crate::tray::Command) {
+        use crate::tray::Command;
+        match cmd {
+            Command::Show => self.show_window(ctx),
+            Command::Minimize => {
+                self.window_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.log("minimized to tray");
+            }
+            Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Command::PlayPause => self.on_play_pause(ctx),
+            Command::Previous => self.on_prev(ctx),
+            Command::Next => self.on_next(ctx),
+            Command::PlaySong(id) => {
+                let Some(entry) = self
+                    .recent
+                    .songs
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned()
+                    .map(crate::store::SessionEntry::into_mirror)
+                else {
+                    return;
+                };
+                self.play_queue(ctx, vec![entry], 0);
+            }
+            Command::PlayPlaylist(id) => {
+                if self.tray_playlist.busy() {
+                    return;
+                }
+                let state = self.backend.state.clone();
+                let fetch_id = id.clone();
+                let rx = self.backend.call(ctx, async move {
+                    shell::commands::get_playlist(&state, fetch_id).await
+                });
+                self.tray_playlist_id = Some(id);
+                self.tray_playlist.start(rx);
+            }
+        }
+    }
+
+    /// Drain tray commands and land their results. Runs in `logic`, so it
+    /// keeps working while the window is hidden.
+    fn tick_tray(&mut self, ctx: &egui::Context) {
+        self.tray.set_enabled(ctx, self.settings.tray_icon);
+        if !self.settings.tray_icon && self.window_hidden {
+            // Never strand a hidden window when the tray is turned off.
+            self.show_window(ctx);
+        }
+        for cmd in self.tray.poll() {
+            self.handle_tray_command(ctx, cmd);
+        }
+        self.tray_playlist.poll();
+        if let Some(detail) = self.tray_playlist.value.take() {
+            self.tray_playlist_id = None;
+            let entries = self.track_entries(&detail.tracks);
+            self.play_queue(ctx, entries, 0);
+            self.note_recent_playlist(&detail.playlist.id, &detail.playlist.name);
+        } else if let Some(err) = self.tray_playlist.error.take() {
+            self.log(format!("tray playlist: {err}"));
+            // A deleted/private playlist should not stay in the menu
+            // forever: drop it so the next click offers the next item.
+            if let Some(id) = self.tray_playlist_id.take() {
+                let before = self.recent.playlists.len();
+                self.recent.playlists.retain(|p| p.id != id);
+                if self.recent.playlists.len() != before {
+                    crate::store::save_recent(&self.recent);
+                }
+            }
+        }
+        self.tray.sync(self.tray_snapshot());
+    }
+
     /// OS fullscreen follows the overlay and the checkbox together.
     fn sync_native_fullscreen(&mut self, ctx: &egui::Context) {
         let want = self.fullscreen && self.settings.native_fs;
@@ -2109,6 +2323,9 @@ impl eframe::App for SonoraApp {
             ctx.request_repaint();
         }
         self.sync_native_fullscreen(ctx);
+        // Last: the snapshot picks up this tick's report, and tray commands
+        // reuse the transport state the player tick just settled.
+        self.tick_tray(ctx);
         crate::store::save_if_changed(&self.settings, &mut self.settings_saved);
     }
 
@@ -2118,6 +2335,7 @@ impl eframe::App for SonoraApp {
     /// in-flight decrypt/decode work (the "close hangs, must terminate"
     /// failure — see `Backend::shutdown`).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray.shutdown();
         self.persist_now();
         self.backend.shutdown();
     }
@@ -2221,12 +2439,14 @@ fn section_line(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImBg, Settings};
+    use super::{ImBg, Settings, SonoraApp};
 
     #[test]
     fn omitted_update_fields_keep_auto_check_on() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(settings.check_updates);
+        assert!(settings.tray_icon);
+        assert!(Settings::default().tray_icon);
         assert_eq!(settings.skipped_version, None);
         assert!(Settings::default().check_updates);
         assert!(!settings.queue_open);
@@ -2235,6 +2455,13 @@ mod tests {
         assert_eq!(Settings::default().home_storefront, "");
         let pinned: Settings = serde_json::from_str(r#"{"home_storefront":"jp"}"#).unwrap();
         assert_eq!(pinned.home_storefront, "jp");
+    }
+
+    #[test]
+    fn sidebar_brand_icon_decodes_the_bundled_png() {
+        let ctx = egui::Context::default();
+        let icon = SonoraApp::brand_icon(&ctx).expect("bundled icon decodes");
+        assert_eq!(icon.size(), [128, 128]);
     }
 
     #[test]
