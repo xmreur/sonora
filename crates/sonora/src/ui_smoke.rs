@@ -159,3 +159,43 @@ fn jam_panel_renders_idle_connecting_and_live_states() {
     harness.run_steps(3);
     assert!(!harness.output().shapes.is_empty());
 }
+
+#[test]
+fn search_history_popup_lists_queries_and_played_songs() {
+    let test = test_app();
+    let mut app = test.app;
+    app.search_history = vec![
+        crate::store::SearchHistoryItem::Query {
+            term: "blond".into(),
+        },
+        crate::store::SearchHistoryItem::Played {
+            id: "s1".into(),
+            title: "Nights".into(),
+            artist: "Frank Ocean".into(),
+            album: "Blonde".into(),
+            duration_ms: Some(180_000),
+            art: None,
+        },
+    ];
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 720.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    harness.get(By::new().role(egui::Role::TextInput)).focus();
+    harness.run_steps(2);
+    harness.get_by_label("Clear search history");
+    harness.get_by_label("blond");
+    harness.get_by_label("Nights \u{2014} Frank Ocean").click();
+    harness.run_steps(2);
+    let state = harness.state();
+    assert_eq!(
+        state.player.queue.len(),
+        1,
+        "played history row starts that song"
+    );
+    assert_eq!(state.player.queue[0].item.id, "s1");
+    assert_eq!(state.player.index, Some(0));
+}

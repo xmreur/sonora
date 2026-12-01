@@ -815,6 +815,7 @@ impl SonoraApp {
                         // dead/unavailable filter (old playTrack's
                         // findIndex on the filtered list). Loose lists
                         // (search, charts) queue only the picked song.
+                        let picked = matches!(queue, RowQueue::Picked);
                         let (queue, start) = match queue {
                             RowQueue::List => {
                                 let start =
@@ -827,6 +828,9 @@ impl SonoraApp {
                             }
                         };
                         self.play_queue(ui.ctx(), queue, start);
+                        if picked {
+                            self.remember_search_play(t);
+                        }
                     }
                 }
                 RowAct::PlayNext(i) => {
