@@ -42,6 +42,7 @@ pub struct Snapshot {
 ///
 /// `Default` is always disabled; `start` is called from `main` after the
 /// egui context exists (and never from the headless UI tests).
+/// Every field is Linux-only, so on other platforms this is an empty no-op.
 #[derive(Default)]
 pub struct Tray {
     #[cfg(target_os = "linux")]
@@ -53,10 +54,6 @@ pub struct Tray {
     #[cfg(target_os = "linux")]
     last: Option<Snapshot>,
 }
-
-#[cfg(not(target_os = "linux"))]
-#[derive(Default)]
-pub struct Tray {}
 
 impl Tray {
     /// Start (or restart) the tray with the user's current preference.
