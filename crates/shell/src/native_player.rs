@@ -680,8 +680,9 @@ impl NativePlayer {
         Ok(())
     }
 
-    /// Resume a paused source. When the engine holds nothing, ask the UI
-    /// to replay the current queue row instead of unpausing silence.
+    /// Resume a paused source. When the engine holds nothing, or the
+    /// current track has played out, ask the UI to replay the current
+    /// queue row instead of unpausing silence.
     pub fn resume_or_replay(&self) -> Result<(), String> {
         match self.resume() {
             Ok(()) => Ok(()),
