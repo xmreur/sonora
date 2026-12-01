@@ -161,7 +161,7 @@ fn jam_panel_renders_idle_connecting_and_live_states() {
 }
 
 #[test]
-fn search_history_popup_lists_queries_and_played_songs() {
+fn search_history_popup_lists_played_songs() {
     let test = test_app();
     let mut app = test.app;
     app.search_history = vec![
@@ -175,6 +175,7 @@ fn search_history_popup_lists_queries_and_played_songs() {
             album: "Blonde".into(),
             duration_ms: Some(180_000),
             art: None,
+            genres: vec!["R&B".into()],
         },
     ];
     let mut harness = Harness::builder()
@@ -187,8 +188,13 @@ fn search_history_popup_lists_queries_and_played_songs() {
     harness.get(By::new().role(egui::Role::TextInput)).focus();
     harness.run_steps(2);
     harness.get_by_label("Clear search history");
-    harness.get_by_label("blond");
-    harness.get_by_label("Nights \u{2014} Frank Ocean").click();
+    assert!(
+        harness.query(By::new().label("blond")).is_none(),
+        "search queries are not listed"
+    );
+    harness
+        .get_by_label("Nights, Frank Ocean, Blonde, 3:00")
+        .click();
     harness.run_steps(2);
     let state = harness.state();
     assert_eq!(
@@ -196,6 +202,12 @@ fn search_history_popup_lists_queries_and_played_songs() {
         1,
         "played history row starts that song"
     );
-    assert_eq!(state.player.queue[0].item.id, "s1");
+    let row = &state.player.queue[0];
+    assert_eq!(row.item.id, "s1");
+    assert_eq!(row.item.title.as_deref(), Some("Nights"));
+    assert_eq!(row.item.artist.as_deref(), Some("Frank Ocean"));
+    assert_eq!(row.album.as_deref(), Some("Blonde"));
+    assert_eq!(row.duration_ms, Some(180_000));
+    assert_eq!(row.genres, ["R&B"]);
     assert_eq!(state.player.index, Some(0));
 }

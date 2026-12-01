@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use apple_music_core::models::{
     AlbumDetail, ArtistDetail, Playlist, PlaylistDetail, SearchResults,
 };
-use egui::{vec2, Margin, Pos2, RichText, Sense, Stroke};
+use egui::{vec2, Align2, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke};
 
 use crate::artwork;
 use crate::backend::{Backend, Pending};
@@ -477,7 +477,7 @@ pub struct SonoraApp {
     pub history: Vec<View>,
     pub search_input: String,
     pub search_term: String,
-    /// Recent searches and songs played from those results. Newest first.
+    /// Songs played from search results. Newest first.
     pub search_history: Vec<crate::store::SearchHistoryItem>,
     /// The history list is open. It stays open when the field loses focus
     /// to a click on a row, so that click still lands.
@@ -552,10 +552,179 @@ impl Default for SonoraApp {
 
 /// One activation in the search-field history popup.
 pub(crate) enum SearchHistAct {
-    Query(String),
     Play(crate::store::SearchHistoryItem),
     Remove(String),
     Clear,
+}
+
+/// Accessible name for a history row: every stored field the row draws.
+fn history_song_label(title: &str, artist: &str, album: &str, duration: Option<&str>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let title = title.trim();
+    if !title.is_empty() {
+        parts.push(title);
+    }
+    let artist = artist.trim();
+    if !artist.is_empty() {
+        parts.push(artist);
+    }
+    let album = album.trim();
+    if !album.is_empty() {
+        parts.push(album);
+    }
+    if let Some(duration) = duration {
+        parts.push(duration);
+    }
+    if parts.is_empty() {
+        "Play song".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn song_meta_line(artist: &str, album: &str) -> String {
+    let artist = artist.trim();
+    let album = album.trim();
+    match (artist.is_empty(), album.is_empty()) {
+        (false, false) => format!("{artist} \u{00b7} {album}"),
+        (false, true) => artist.to_owned(),
+        (true, false) => album.to_owned(),
+        (true, true) => String::new(),
+    }
+}
+
+fn played_history_row(
+    ui: &mut egui::Ui,
+    item: &crate::store::SearchHistoryItem,
+    covers: &mut artwork::Covers,
+    backend: &Backend,
+    out: &mut Option<SearchHistAct>,
+) {
+    let crate::store::SearchHistoryItem::Played {
+        title,
+        artist,
+        album,
+        duration_ms,
+        art,
+        ..
+    } = item
+    else {
+        return;
+    };
+    let key = crate::store::search_history_key(item);
+    let duration = duration_ms.map(widgets::fmt_time);
+    let label = history_song_label(title, artist, album, duration.as_deref());
+    let sub = song_meta_line(artist, album);
+    let cover = art
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .and_then(|url| covers.get(ui.ctx(), backend, url, 60));
+
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(width, 56.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let remove_w = 22.0;
+            let gap = ui.spacing().item_spacing.x;
+            let row_w = (ui.available_width() - remove_w - gap).max(40.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left(), rect.top() + 2.0),
+                        vec2(rect.width(), 52.0),
+                    ),
+                    CornerRadius::from(8.0),
+                    c::PANEL2,
+                );
+            }
+            paint_history_song(ui, rect, title, &sub, duration.as_deref(), cover.as_ref());
+            if resp.clicked() {
+                *out = Some(SearchHistAct::Play(item.clone()));
+            }
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            let remove_tip = if title.trim().is_empty() {
+                "Remove".to_owned()
+            } else {
+                format!("Remove {}", title.trim())
+            };
+            if ui
+                .add_sized(
+                    vec2(remove_w, remove_w),
+                    egui::Button::new(RichText::new("\u{00d7}").color(c::DIM)).frame(false),
+                )
+                .on_hover_text(remove_tip)
+                .clicked()
+            {
+                *out = Some(SearchHistAct::Remove(key));
+            }
+        },
+    );
+}
+
+fn paint_history_song(
+    ui: &egui::Ui,
+    rect: Rect,
+    title: &str,
+    sub: &str,
+    duration: Option<&str>,
+    cover: Option<&egui::TextureHandle>,
+) {
+    let painter = ui.painter();
+    let art = 40.0;
+    let art_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.center().y - art / 2.0),
+        vec2(art, art),
+    );
+    if let Some(tex) = cover {
+        widgets::paint_cover(painter, art_rect, tex, 6.0);
+    } else {
+        let letter = title
+            .trim()
+            .chars()
+            .find(|ch| ch.is_alphanumeric())
+            .unwrap_or('\u{266a}');
+        icons::letter_tile(painter, art_rect, [6.0; 4], letter);
+    }
+
+    let dur_w = if duration.is_some() { 46.0 } else { 0.0 };
+    let text_x = art_rect.right() + 10.0;
+    let text_w = (rect.right() - 8.0 - dur_w - text_x).max(20.0);
+    let title_y = if sub.is_empty() {
+        rect.center().y - 8.0
+    } else {
+        rect.center().y - 16.0
+    };
+    widgets::paint_truncated(
+        painter,
+        title.trim(),
+        fonts::body_font(14.0),
+        Pos2::new(text_x, title_y),
+        text_w,
+        c::TEXT,
+    );
+    if !sub.is_empty() {
+        widgets::paint_truncated(
+            painter,
+            sub,
+            fonts::body_font(12.0),
+            Pos2::new(text_x, rect.center().y + 2.0),
+            text_w,
+            c::DIM,
+        );
+    }
+    if let Some(duration) = duration {
+        painter.text(
+            Pos2::new(rect.right() - 6.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            duration,
+            fonts::body_font(12.0),
+            c::DIM,
+        );
+    }
 }
 
 impl SonoraApp {
@@ -681,8 +850,7 @@ impl SonoraApp {
             return;
         }
         self.log(format!("search “{term}”"));
-        self.search_term = term.clone();
-        self.remember_search(crate::store::SearchHistoryItem::Query { term });
+        self.search_term = term;
         // Results refetch for the new term (the slot auto-starts in-view).
         self.catalog.search.clear();
         self.history.clear();
@@ -713,15 +881,12 @@ impl SonoraApp {
             album: track.album.clone(),
             duration_ms: track.duration_ms,
             art,
+            genres: track.genres.clone(),
         });
     }
 
     pub(crate) fn apply_search_history(&mut self, ctx: &egui::Context, act: SearchHistAct) {
         match act {
-            SearchHistAct::Query(term) => {
-                self.search_input = term;
-                self.run_search();
-            }
             SearchHistAct::Play(item) => {
                 let Some(entry) = item.played_mirror() else {
                     return;
@@ -744,23 +909,29 @@ impl SonoraApp {
         }
     }
 
-    /// Recent searches and played results under the search field.
-    /// The typed text filters the list; an empty field shows all of it.
-    /// `open` is egui's popup flag: a click outside clears it, a click
-    /// on a row does not.
+    /// Songs played from search results, under the search field.
+    /// Typed text filters title, artist, and album; an empty field shows
+    /// the whole list. A click on the row plays that song. `open` is
+    /// egui's popup flag: a click outside clears it, a click on a row
+    /// does not.
     fn show_search_history(
         anchor: &egui::Response,
         history: &[crate::store::SearchHistoryItem],
         typed: &str,
         open: &mut bool,
         out: &mut Option<SearchHistAct>,
+        covers: &mut artwork::Covers,
+        backend: &Backend,
     ) {
-        use crate::store::{search_history_key, search_history_matches, SearchHistoryItem};
-        let matches = search_history_matches(history, typed);
-        if matches.is_empty() {
+        use crate::store::{search_history_matches, SearchHistoryItem};
+        let played: Vec<&SearchHistoryItem> = search_history_matches(history, typed)
+            .into_iter()
+            .filter(|item| matches!(item, SearchHistoryItem::Played { .. }))
+            .collect();
+        if played.is_empty() {
             return;
         }
-        let width = anchor.rect.width().max(240.0);
+        let width = anchor.rect.width().max(280.0);
         egui::Popup::from_response(anchor)
             .open_bool(open)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -770,68 +941,24 @@ impl SonoraApp {
                 egui::Frame::new()
                     .fill(c::PANEL)
                     .stroke(Stroke::new(1.0, c::LINE))
-                    .corner_radius(egui::CornerRadius::from(10.0))
+                    .corner_radius(CornerRadius::from(10.0))
                     .inner_margin(8.0),
             )
             .show(|ui| {
                 ui.set_min_width(width);
                 ui.set_max_width(width);
                 ui.label(
-                    RichText::new("RECENT")
+                    RichText::new("PLAYED")
                         .font(fonts::strong_font(12.0))
                         .color(c::DIM),
                 );
                 ui.add_space(2.0);
                 egui::ScrollArea::vertical()
-                    .max_height(280.0)
+                    .max_height(320.0)
                     .show(ui, |ui| {
-                        for item in &matches {
-                            let key = search_history_key(item);
-                            let (kind, label) = match item {
-                                SearchHistoryItem::Query { term } => ("Search", term.clone()),
-                                SearchHistoryItem::Played { title, artist, .. } => {
-                                    let label = if artist.is_empty() {
-                                        title.clone()
-                                    } else {
-                                        format!("{title} \u{2014} {artist}")
-                                    };
-                                    ("Played", label)
-                                }
-                            };
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    vec2(58.0, 22.0),
-                                    egui::Label::new(RichText::new(kind).size(12.0).color(c::DIM)),
-                                );
-                                let text_w = (width - 58.0 - 28.0 - 16.0).max(40.0);
-                                if ui
-                                    .add_sized(
-                                        vec2(text_w, 22.0),
-                                        egui::Button::new(RichText::new(&label).color(c::TEXT))
-                                            .frame(false)
-                                            .truncate(),
-                                    )
-                                    .clicked()
-                                {
-                                    *out = Some(match (*item).clone() {
-                                        SearchHistoryItem::Query { term } => {
-                                            SearchHistAct::Query(term)
-                                        }
-                                        played => SearchHistAct::Play(played),
-                                    });
-                                }
-                                if ui
-                                    .add_sized(
-                                        vec2(22.0, 22.0),
-                                        egui::Button::new(RichText::new("\u{00d7}").color(c::DIM))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text(format!("Remove {label}"))
-                                    .clicked()
-                                {
-                                    *out = Some(SearchHistAct::Remove(key));
-                                }
-                            });
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for item in &played {
+                            played_history_row(ui, item, covers, backend, out);
                         }
                     });
                 ui.add_space(4.0);
@@ -1637,7 +1764,15 @@ impl SonoraApp {
                         let history = self.search_history.clone();
                         let typed = self.search_input.clone();
                         let mut open = self.search_history_open;
-                        Self::show_search_history(&resp, &history, &typed, &mut open, &mut hist);
+                        Self::show_search_history(
+                            &resp,
+                            &history,
+                            &typed,
+                            &mut open,
+                            &mut hist,
+                            &mut self.covers,
+                            &self.backend,
+                        );
                         self.search_history_open = open;
                     }
                     if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {

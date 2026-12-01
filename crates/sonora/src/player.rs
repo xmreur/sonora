@@ -3431,18 +3431,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn search_history_records_queries_and_played_search_results() {
+    fn search_history_records_played_search_results() {
         let mut app = test_app();
         app.search_input = "  blond  ".into();
         app.run_search();
         assert_eq!(app.search_term, "blond");
-        assert_eq!(app.search_history.len(), 1);
-        app.search_input = "Blond".into();
-        app.run_search();
-        assert_eq!(
-            app.search_history.len(),
-            1,
-            "repeating a query does not duplicate it"
+        assert!(
+            app.search_history.is_empty(),
+            "a search by itself is not history"
         );
 
         let track = Track {
@@ -3450,18 +3446,24 @@ pub(crate) mod tests {
             title: "Nights".into(),
             artist: "Frank Ocean".into(),
             album: "Blonde".into(),
+            duration_ms: Some(180_000),
+            artwork: Some(apple_music_core::models::Artwork {
+                url: "https://example.invalid/{w}x{h}bb.jpg".into(),
+                width: None,
+                height: None,
+            }),
+            genres: vec!["R&B".into()],
             ..Track::default()
         };
         app.view = crate::app::View::Browse;
         app.remember_search_play(&track);
-        assert_eq!(
-            app.search_history.len(),
-            1,
+        assert!(
+            app.search_history.is_empty(),
             "a play outside search is not a search result"
         );
         app.view = crate::app::View::Search;
         app.remember_search_play(&track);
-        assert_eq!(app.search_history.len(), 2);
+        assert_eq!(app.search_history.len(), 1);
         assert!(matches!(
             &app.search_history[0],
             crate::store::SearchHistoryItem::Played { id, .. } if id == "s1"
@@ -3471,12 +3473,22 @@ pub(crate) mod tests {
         let item = app.search_history[0].clone();
         app.apply_search_history(&ctx, crate::app::SearchHistAct::Play(item));
         assert_eq!(app.player.queue.len(), 1);
-        assert_eq!(app.player.queue[0].item.id, "s1");
+        let row = &app.player.queue[0];
+        assert_eq!(row.item.id, "s1");
+        assert_eq!(row.item.title.as_deref(), Some("Nights"));
+        assert_eq!(row.item.artist.as_deref(), Some("Frank Ocean"));
+        assert_eq!(row.album.as_deref(), Some("Blonde"));
+        assert_eq!(row.duration_ms, Some(180_000));
+        assert_eq!(
+            row.art.as_deref(),
+            Some("https://example.invalid/{w}x{h}bb.jpg")
+        );
+        assert_eq!(row.genres, ["R&B"]);
         assert_eq!(app.player.index, Some(0));
 
-        let key = crate::store::search_history_key(&app.search_history[1]);
+        let key = crate::store::search_history_key(&app.search_history[0]);
         app.apply_search_history(&ctx, crate::app::SearchHistAct::Remove(key));
-        assert_eq!(app.search_history.len(), 1);
+        assert!(app.search_history.is_empty());
         app.apply_search_history(&ctx, crate::app::SearchHistAct::Clear);
         assert!(app.search_history.is_empty());
         let empty = Track::default();
