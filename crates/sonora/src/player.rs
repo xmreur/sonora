@@ -2915,10 +2915,7 @@ pub(crate) mod tests {
         assert_eq!(app.player.index, Some(1));
         app.on_play_pause(&ctx);
         assert_eq!(app.player.index, Some(1));
-        assert!(
-            app.player.awaiting.is_some(),
-            "play restarts the last song"
-        );
+        assert!(app.player.awaiting.is_some(), "play restarts the last song");
     }
 
     /// Dead-end collapse: some ends are reported as stopped at ~0 instead
