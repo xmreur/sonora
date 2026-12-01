@@ -6141,7 +6141,7 @@ dependencies = [
 
 [[package]]
 name = "sonora"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "ab_glyph",
  "apple-music-core",
