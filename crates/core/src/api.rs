@@ -591,17 +591,27 @@ impl<'a> ApiClient<'a> {
         Ok(parse_charts_response(&v))
     }
 
-    /// Artist + their albums. `?include=albums` alone truncates the
-    /// to-many relationship, which can hide a brand-new single behind a
-    /// large back catalog — so the relationship endpoint is paged as well,
-    /// merged (deduped), and sorted newest-first.
+    /// Artist, top songs, similar artists, and their albums.
+    /// `?include=albums` alone truncates the to-many relationship, which
+    /// can hide a brand-new single behind a large back catalog — so the
+    /// relationship endpoint is paged as well, merged (deduped), and
+    /// sorted newest-first. Views, editorial notes, and header art ride
+    /// the same call; a storefront that rejects that query falls back to
+    /// albums only.
     pub async fn get_artist(&self, id: &str) -> Result<ArtistDetail> {
-        let v = self
-            .get_json(
-                self.catalog_url(&format!("/artists/{id}?include=albums")),
-                false,
-            )
-            .await?;
+        let rich = self.catalog_url(&format!(
+            "/artists/{id}?include=albums&views=top-songs,similar-artists&extend=editorialNotes,editorialArtwork"
+        ));
+        let v = match self.get_json(rich, false).await {
+            Ok(v) => v,
+            Err(_) => {
+                self.get_json(
+                    self.catalog_url(&format!("/artists/{id}?include=albums")),
+                    false,
+                )
+                .await?
+            }
+        };
         let mut detail = parse_artist_detail(&v)
             .ok_or_else(|| CoreError::Http("artist: empty response".into()))?;
         let href = v

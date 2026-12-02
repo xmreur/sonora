@@ -317,6 +317,10 @@ pub struct Artist {
     pub genres: Vec<String>,
     #[serde(default)]
     pub artwork: Option<Artwork>,
+    /// Wide editorial still for the header (`subscriptionHero` and the
+    /// other full-bleed crops). Search hits usually omit it.
+    #[serde(default)]
+    pub banner: Option<Artwork>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -324,6 +328,16 @@ pub struct ArtistDetail {
     pub artist: Artist,
     #[serde(default)]
     pub albums: Vec<Album>,
+    /// `views["top-songs"]` — most-played catalog songs. Empty when this
+    /// storefront has no chart for the artist.
+    #[serde(default)]
+    pub top_songs: Vec<Track>,
+    /// `views["similar-artists"]`.
+    #[serde(default)]
+    pub similar: Vec<Artist>,
+    /// Plain-text `editorialNotes` (`short`, else tags stripped from `standard`).
+    #[serde(default)]
+    pub editorial: Option<String>,
 }
 
 fn artwork_from_api(a: &serde_json::Value) -> Option<Artwork> {
@@ -489,6 +503,20 @@ pub fn parse_album_item(item: &serde_json::Value) -> Album {
     }
 }
 
+/// Wide header still. The artist page prefers the subscription hero, then
+/// the other full-bleed crops. Brand logos are not headers.
+fn editorial_banner(attrs: Option<&serde_json::Value>) -> Option<Artwork> {
+    let map = attrs?.get("editorialArtwork")?.as_object()?;
+    const KEYS: &[&str] = &[
+        "subscriptionHero",
+        "bannerUber",
+        "centeredFullscreenBackground",
+        "storeFlowcase",
+    ];
+    KEYS.iter()
+        .find_map(|key| map.get(*key).and_then(artwork_from_api))
+}
+
 pub fn parse_artist_item(item: &serde_json::Value) -> Artist {
     let attrs = item.get("attributes");
     Artist {
@@ -514,6 +542,7 @@ pub fn parse_artist_item(item: &serde_json::Value) -> Artist {
         artwork: attrs
             .and_then(|a| a.get("artwork"))
             .and_then(artwork_from_api),
+        banner: editorial_banner(attrs),
     }
 }
 
@@ -733,10 +762,42 @@ pub fn parse_album_detail(json: &serde_json::Value) -> Option<AlbumDetail> {
     })
 }
 
-/// Parse artist detail (`?include=albums`): first `data` entry + its albums.
-/// Apple sometimes repeats an album inside the relationship, so ids are
-/// deduped here (first occurrence wins); the paged fetch in `get_artist`
-/// dedupes against this list as well.
+/// `attributes.editorialNotes` as one plain paragraph. `short` wins;
+/// `standard` is HTML and loses its tags.
+fn editorial_plain(attrs: Option<&serde_json::Value>) -> Option<String> {
+    let notes = attrs?.get("editorialNotes")?;
+    let raw = notes
+        .get("short")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| notes.get("standard").and_then(|s| s.as_str()))?;
+    let spaced = raw
+        .replace("<br>", " ")
+        .replace("<br/>", " ")
+        .replace("<br />", " ")
+        .replace("</p>", " ")
+        .replace("<p>", " ")
+        .replace("</div>", " ")
+        .replace("&nbsp;", " ")
+        .replace("&#160;", " ");
+    let text = strip_xml_tags(&spaced);
+    (!text.is_empty()).then_some(text)
+}
+
+fn view_slice<'a>(item: &'a serde_json::Value, name: &str) -> &'a [serde_json::Value] {
+    item.get("views")
+        .and_then(|views| views.get(name))
+        .and_then(|view| view.get("data"))
+        .and_then(|data| data.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Parse artist detail (`?include=albums`, optional `views` and
+/// `editorialNotes`): first `data` entry, its albums, top songs, and
+/// similar artists. Apple sometimes repeats an album inside the
+/// relationship, so ids are deduped here (first occurrence wins); the
+/// paged fetch in `get_artist` dedupes against this list as well.
 pub fn parse_artist_detail(json: &serde_json::Value) -> Option<ArtistDetail> {
     let item = json.get("data")?.as_array()?.first()?;
     let albums: Vec<Album> = item
@@ -746,9 +807,22 @@ pub fn parse_artist_detail(json: &serde_json::Value) -> Option<ArtistDetail> {
         .and_then(|d| d.as_array())
         .map(|arr| arr.iter().map(parse_album_item).collect())
         .unwrap_or_default();
+    let top_songs = view_slice(item, "top-songs")
+        .iter()
+        .map(parse_track_item)
+        .filter(|t| !t.id.is_empty() && !t.unavailable)
+        .collect();
+    let similar = view_slice(item, "similar-artists")
+        .iter()
+        .map(parse_artist_item)
+        .filter(|a| !a.id.is_empty() && !a.name.is_empty())
+        .collect();
     Some(ArtistDetail {
         artist: parse_artist_item(item),
         albums: dedupe_albums(albums),
+        top_songs,
+        similar,
+        editorial: editorial_plain(item.get("attributes")),
     })
 }
 
@@ -1769,6 +1843,52 @@ mod tests {
         let det = parse_artist_detail(&d).unwrap();
         let ids: Vec<&str> = det.albums.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["al1", "al2"]);
+    }
+
+    #[test]
+    fn artist_detail_reads_views_and_editorial() {
+        let d: serde_json::Value = serde_json::from_str(
+            r#"{"data":[{"id":"a9","attributes":{"name":"Singer","editorialNotes":{"short":"  Plain note  ","standard":"<p>Ignored</p>"}},"relationships":{"albums":{"data":[{"id":"al1","attributes":{"name":"Hits"}}]}},"views":{"top-songs":{"data":[{"id":"t1","attributes":{"name":"Song","artistName":"Singer","albumName":"Hits"}}]},"similar-artists":{"data":[{"id":"a2","attributes":{"name":"Other","genreNames":["Pop"]}}]}}}]}"#,
+        )
+        .unwrap();
+        let det = parse_artist_detail(&d).unwrap();
+        assert_eq!(det.editorial.as_deref(), Some("Plain note"));
+        assert_eq!(det.top_songs.len(), 1);
+        assert_eq!(det.top_songs[0].title, "Song");
+        assert_eq!(det.top_songs[0].album, "Hits");
+        assert_eq!(det.similar.len(), 1);
+        assert_eq!(det.similar[0].name, "Other");
+        assert_eq!(det.albums.len(), 1);
+
+        let html: serde_json::Value = serde_json::from_str(
+            r#"{"data":[{"id":"a9","attributes":{"name":"Singer","editorialNotes":{"standard":"<p>Born in Oslo.</p><p>Plays &amp; sings.</p>"}},"views":{"top-songs":{"data":[{"id":"","attributes":{}}]}}}]}"#,
+        )
+        .unwrap();
+        let det = parse_artist_detail(&html).unwrap();
+        assert_eq!(
+            det.editorial.as_deref(),
+            Some("Born in Oslo. Plays & sings.")
+        );
+        assert!(det.top_songs.is_empty());
+        assert!(det.similar.is_empty());
+        assert!(det.artist.banner.is_none());
+    }
+
+    #[test]
+    fn artist_banner_prefers_subscription_hero() {
+        let d: serde_json::Value = serde_json::from_str(
+            r#"{"data":[{"id":"a9","attributes":{"name":"Singer","artwork":{"url":"https://x/sq.jpg","width":1000,"height":1000},"editorialArtwork":{"brandLogo":{"url":"https://x/logo.jpg","width":200,"height":80},"subscriptionHero":{"url":"https://x/hero.jpg","width":4320,"height":1800}}}}]}"#,
+        )
+        .unwrap();
+        let det = parse_artist_detail(&d).unwrap();
+        assert_eq!(
+            det.artist.banner.as_ref().map(|a| a.url.as_str()),
+            Some("https://x/hero.jpg")
+        );
+        assert_eq!(
+            det.artist.artwork.as_ref().map(|a| a.url.as_str()),
+            Some("https://x/sq.jpg")
+        );
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn boots_the_real_app_and_renders() {
     harness.get_by_label("Settings");
     harness.get_by_label("Search");
     // Homepage storefront picker (Browse is the boot view).
-    harness.get_by_label("Storefront");
+    harness.get_by_label("Charts · Automatic");
     let queues: Vec<_> = harness
         .query_all(By::new().label("Queue"))
         .map(|n| format!("{:?}@{:?}", n.accesskit_node().role(), n.rect()))
@@ -164,6 +164,10 @@ fn jam_panel_renders_idle_connecting_and_live_states() {
 fn search_history_popup_lists_played_songs() {
     let test = test_app();
     let mut app = test.app;
+    // Home paints live chart titles in the bold face. A storefront holiday
+    // emoji in one of those titles panics that face, and this test only
+    // needs the top-bar search field.
+    app.view = View::Search;
     app.search_history = vec![
         crate::store::SearchHistoryItem::Query {
             term: "blond".into(),
@@ -210,4 +214,310 @@ fn search_history_popup_lists_played_songs() {
     assert_eq!(row.duration_ms, Some(180_000));
     assert_eq!(row.genres, ["R&B"]);
     assert_eq!(state.player.index, Some(0));
+}
+
+#[test]
+fn artist_page_plays_top_songs() {
+    use apple_music_core::models::{Album, Artist, ArtistDetail, Track};
+
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Artist("a9".into());
+    app.catalog.artist_id = "a9".into();
+    app.catalog.artists.value = Some(ArtistDetail {
+        artist: Artist {
+            id: "a9".into(),
+            name: "Singer".into(),
+            genres: vec!["Pop".into(), "Music".into()],
+            ..Default::default()
+        },
+        albums: vec![Album {
+            id: "al1".into(),
+            title: "Hits".into(),
+            artist: "Singer".into(),
+            track_count: Some(10),
+            release_date: Some("2016-08-20".into()),
+            ..Default::default()
+        }],
+        top_songs: vec![Track {
+            id: "t1".into(),
+            title: "Nights".into(),
+            artist: "Singer".into(),
+            album: "Hits".into(),
+            duration_ms: Some(180_000),
+            ..Default::default()
+        }],
+        similar: vec![Artist {
+            id: "a2".into(),
+            name: "Other".into(),
+            genres: vec!["Pop".into()],
+            ..Default::default()
+        }],
+        editorial: Some("A short note about the singer.".into()),
+    });
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 800.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    harness.get_by_label("Singer");
+    harness.get_by_label("Pop");
+    harness.get_by_label("1 album");
+    harness.get_by_label("Top Songs");
+    harness.get_by_label("Latest Release");
+    harness.get_by_label("Discography");
+    harness.get_by_label("Similar Artists");
+    harness.get_by_label("A short note about the singer.");
+    harness.get_by_label("Shuffle").click();
+    harness.run_steps(2);
+    let state = harness.state();
+    assert_eq!(state.player.queue.len(), 1, "shuffle plays the top songs");
+    assert_eq!(state.player.queue[0].item.id, "t1");
+    assert_eq!(state.view, View::Artist("a9".into()));
+}
+
+#[test]
+fn home_shows_chart_shelves() {
+    use apple_music_core::models::{Album, Playlist, SearchResults, Track};
+
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Browse;
+    app.catalog.charts.value = Some(SearchResults {
+        tracks: (1..=5)
+            .map(|n| Track {
+                id: format!("t{n}"),
+                title: format!("Song {n}"),
+                artist: "Singer".into(),
+                album: "Hits".into(),
+                duration_ms: Some(180_000),
+                ..Default::default()
+            })
+            .collect(),
+        albums: vec![Album {
+            id: "al1".into(),
+            title: "Hits".into(),
+            artist: "Singer".into(),
+            ..Default::default()
+        }],
+        playlists: vec![Playlist {
+            id: "pl1".into(),
+            name: "Focus".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 800.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    harness.get_by_label("Home");
+    harness.get_by_label("Top Albums");
+    harness.get_by_label("Top Playlists");
+    harness.get_by_label("Top Songs");
+    harness.get_by_label("Charts · Automatic");
+}
+
+#[test]
+fn storefront_picker_filters_and_selects() {
+    use apple_music_core::models::SearchResults;
+
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Browse;
+    // Seed charts so Home does not fetch the live catalog. A holiday title
+    // in the bold face panics the test if that response paints.
+    app.catalog.charts.value = Some(SearchResults::default());
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 800.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+
+    harness.get_by_label("Charts · Automatic").click();
+    harness.run_steps(2);
+    harness
+        .get(By::new().predicate(|node| {
+            node.data()
+                .placeholder()
+                .is_some_and(|hint| hint == "Search countries")
+        }))
+        .type_text("japan");
+    harness.run_steps(2);
+
+    assert!(
+        harness.query_by_label("Germany").is_none(),
+        "the country list should filter while typing"
+    );
+    assert!(harness.query_by_label("Automatic — your account").is_none());
+    harness.get_by_label("Japan").click();
+    harness.run_steps(2);
+
+    assert_eq!(harness.state().settings.home_storefront, "jp");
+    harness.get_by_label("Charts · Japan");
+}
+
+#[test]
+fn settings_page_lists_the_main_sections() {
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Settings;
+    // Home is not showing, but a live chart fetch can still paint a holiday
+    // title in the bold face and panic this test.
+    app.catalog.charts.value = Some(apple_music_core::models::SearchResults::default());
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 900.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    for label in ["Account", "Library", "Screen", "General", "Connect"] {
+        harness.get_by_label(label);
+    }
+    harness.get_by_label("Sign in with Apple Music");
+    harness.get_by_label("Show advanced login");
+    assert!(harness.query_by_label("Charts country").is_none());
+    harness.get_by_label("Library").click();
+    harness.run_steps(2);
+    harness.get_by_label("Charts country");
+    assert!(harness.query_by_label("Sign in with Apple Music").is_none());
+    harness.get_by_label("Screen").click();
+    harness.run_steps(2);
+    harness.get_by_label("Show lyrics in fullscreen");
+    harness.get_by_label("General").click();
+    harness.run_steps(2);
+    harness.get_by_label("Check for updates automatically");
+    harness.get_by_label("Connect").click();
+    harness.run_steps(2);
+    harness.get_by_label("Let guests control playback");
+    harness.get_by_label("Search");
+}
+
+#[test]
+fn album_page_shuffles_tracks() {
+    use apple_music_core::models::{Album, AlbumDetail, Track};
+
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Album("al1".into());
+    app.catalog.album_id = "al1".into();
+    app.catalog.albums.value = Some(AlbumDetail {
+        album: Album {
+            id: "al1".into(),
+            title: "Blonde".into(),
+            artist: "Frank Ocean".into(),
+            release_date: Some("2016-08-20".into()),
+            track_count: Some(10),
+            ..Default::default()
+        },
+        tracks: vec![
+            Track {
+                id: "t1".into(),
+                title: "Nights".into(),
+                artist: "Frank Ocean".into(),
+                album: "Blonde".into(),
+                duration_ms: Some(180_000),
+                genres: vec!["R&B".into()],
+                ..Default::default()
+            },
+            Track {
+                id: "t2".into(),
+                title: "Ivy".into(),
+                artist: "Frank Ocean".into(),
+                album: "Blonde".into(),
+                duration_ms: Some(120_000),
+                genres: vec!["R&B".into()],
+                ..Default::default()
+            },
+        ],
+    });
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 800.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    harness.get_by_label("ALBUM");
+    harness.get_by_label("Blonde");
+    harness.get_by_label("R&B · 2016 · 2 songs · 5 min");
+    harness.get_by_label("Shuffle").click();
+    harness.run_steps(2);
+    let state = harness.state();
+    let mut ids: Vec<String> = state
+        .player
+        .queue
+        .iter()
+        .map(|e| e.item.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["t1".to_string(), "t2".to_string()]);
+    assert_eq!(state.view, View::Album("al1".into()));
+}
+
+#[test]
+fn playlist_page_shuffles_tracks() {
+    use apple_music_core::models::{Playlist, PlaylistDetail, Track};
+
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Playlist("pl.1".into());
+    app.catalog.playlist_id = "pl.1".into();
+    app.catalog.playlist.value = Some(PlaylistDetail {
+        playlist: Playlist {
+            id: "pl.1".into(),
+            name: "Night Drive".into(),
+            description: Some("Late night.".into()),
+            is_public: Some(true),
+            ..Default::default()
+        },
+        tracks: vec![
+            Track {
+                id: "t1".into(),
+                title: "Nights".into(),
+                artist: "Frank Ocean".into(),
+                duration_ms: Some(180_000),
+                ..Default::default()
+            },
+            Track {
+                id: "t2".into(),
+                title: "Ivy".into(),
+                artist: "Frank Ocean".into(),
+                duration_ms: Some(120_000),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 800.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    harness.get_by_label("PLAYLIST");
+    harness.get_by_label("Night Drive");
+    harness.get_by_label("2 songs · 5 min · public");
+    harness.get_by_label("Late night.");
+    harness.get_by_label("Shuffle").click();
+    harness.run_steps(2);
+    let state = harness.state();
+    let mut ids: Vec<String> = state
+        .player
+        .queue
+        .iter()
+        .map(|e| e.item.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["t1".to_string(), "t2".to_string()]);
+    assert_eq!(state.view, View::Playlist("pl.1".into()));
 }

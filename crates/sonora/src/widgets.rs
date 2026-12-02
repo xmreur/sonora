@@ -488,6 +488,67 @@ pub fn card(ui: &mut Ui, width: f32, card: &Card) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn paint_centered(painter: &Painter, text: &str, font_id: FontId, rect: Rect, color: Color32) {
+    let mut job = LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.halign = egui::Align::Center;
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+}
+
+/// Circular portrait (artist). Name under the circle, genre on the next line.
+pub fn round_card(ui: &mut Ui, diameter: f32, card: &Card) -> egui::Response {
+    let lines = if card.sub.is_empty() { 1.0 } else { 2.0 };
+    let text_h = 16.0 * lines + 4.0;
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(diameter, diameter + 8.0 + text_h), Sense::click());
+    let painter = ui.painter();
+    let art = Rect::from_min_size(rect.min, vec2(diameter, diameter));
+    if resp.hovered() {
+        painter.circle_stroke(
+            art.center(),
+            diameter / 2.0 + 3.0,
+            Stroke::new(2.0, c::ACCENT2),
+        );
+    }
+    if let Some(tex) = &card.cover {
+        paint_cover(painter, art, tex, diameter / 2.0);
+    } else {
+        icons::letter_tile(painter, art, [diameter / 2.0; 4], card.letter);
+    }
+    let name_rect =
+        Rect::from_min_size(pos2(rect.left(), art.bottom() + 6.0), vec2(diameter, 16.0));
+    paint_centered(
+        painter,
+        &card.title,
+        fonts::strong_font(12.5),
+        name_rect,
+        c::TEXT,
+    );
+    if !card.sub.is_empty() {
+        let sub_rect = Rect::from_min_size(
+            pos2(rect.left(), name_rect.bottom() + 1.0),
+            vec2(diameter, 15.0),
+        );
+        paint_centered(painter, &card.sub, fonts::body_font(11.0), sub_rect, c::DIM);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// How many `min_card`-wide cards fit per row and how wide they end up
 /// (the CSS `grid-template-columns: repeat(auto-fill, minmax(150px, 1fr))`).
 /// Object-fit cover into `rect`, cropped to the destination aspect and
@@ -583,9 +644,9 @@ pub fn cards_layout(ui: &Ui, min_card: f32) -> (usize, f32) {
     (n, w.max(40.0))
 }
 
-/// A bordered settings card (old `.settings-grid`), capped at 520 px.
+/// A bordered settings card, capped so a wide window does not stretch every row.
 pub fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let width = 520.0_f32.min(ui.available_width());
+    let width = 640.0_f32.min(ui.available_width());
     ui.allocate_ui_with_layout(
         vec2(width, 0.0),
         egui::Layout::top_down(egui::Align::Min),
@@ -620,13 +681,15 @@ pub fn page_skeleton(ui: &mut Ui, kind: PageSkeleton) {
     let color = skeleton_color(ui.input(|i| i.time));
     match kind {
         PageSkeleton::Browse => {
-            bone_bar(ui, 150.0, 20.0, color);
-            ui.add_space(8.0);
-            bone_rows(ui, 6, color);
-            ui.add_space(18.0);
-            bone_bar(ui, 130.0, 20.0, color);
+            bone_bar(ui, 120.0, 22.0, color);
+            ui.add_space(16.0);
+            bone_bar(ui, 140.0, 18.0, color);
             ui.add_space(8.0);
             bone_cards(ui, 1, color);
+            ui.add_space(18.0);
+            bone_bar(ui, 130.0, 18.0, color);
+            ui.add_space(8.0);
+            bone_rows(ui, 4, color);
         }
         PageSkeleton::Search => {
             bone_bar(ui, 70.0, 14.0, color);
@@ -637,20 +700,27 @@ pub fn page_skeleton(ui: &mut Ui, kind: PageSkeleton) {
             ui.add_space(8.0);
             bone_cards(ui, 1, color);
         }
-        PageSkeleton::Playlists => bone_cards(ui, 2, color),
+        PageSkeleton::Playlists => {
+            bone_bar(ui, 140.0, 22.0, color);
+            ui.add_space(14.0);
+            bone_cards(ui, 2, color);
+        }
         PageSkeleton::Album | PageSkeleton::Playlist => {
             bone_detail(ui, color);
             ui.add_space(12.0);
             bone_rows(ui, 8, color);
         }
         PageSkeleton::Artist => {
-            bone_bar(ui, 220.0, 26.0, color);
+            let w = ui.available_width();
+            let h = (w * 0.5).clamp(280.0, 420.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, color);
+            ui.add_space(18.0);
+            bone_bar(ui, 110.0, 18.0, color);
             ui.add_space(8.0);
-            bone_bar(ui, 140.0, 13.0, color);
+            bone_rows(ui, 5, color);
             ui.add_space(16.0);
-            bone_bar(ui, 72.0, 13.0, color);
-            ui.add_space(8.0);
-            bone_cards(ui, 2, color);
+            bone_cards(ui, 1, color);
         }
         PageSkeleton::Lyrics => {
             ui.vertical_centered(|ui| {
@@ -763,24 +833,24 @@ fn bone_cards(ui: &mut Ui, rows: usize, color: Color32) {
 }
 
 fn bone_detail(ui: &mut Ui, color: Color32) {
-    ui.horizontal(|ui| {
-        let side = (ui.available_width() * 0.28).clamp(112.0, 220.0);
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        let side = (ui.available_width() * 0.30).clamp(180.0, 260.0);
         let (art, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
         ui.painter()
             .rect_filled(art, CornerRadius::from(12.0), color);
-        let col_w = ui.available_width().max(80.0);
-        ui.allocate_ui_with_layout(
-            vec2(col_w, side),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.add_space(24.0);
-                bone_bar(ui, col_w * 0.62, 24.0, color);
-                ui.add_space(10.0);
-                bone_bar(ui, col_w * 0.36, 14.0, color);
-                ui.add_space(8.0);
-                bone_bar(ui, col_w * 0.28, 12.0, color);
-            },
-        );
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            bone_bar(ui, 72.0, 12.0, color);
+            ui.add_space(8.0);
+            bone_bar(ui, 240.0, 28.0, color);
+            ui.add_space(8.0);
+            bone_bar(ui, 140.0, 14.0, color);
+            ui.add_space(6.0);
+            bone_bar(ui, 180.0, 12.0, color);
+            ui.add_space(16.0);
+            let (play, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+            ui.painter().circle_filled(play.center(), 26.0, color);
+        });
     });
 }
 

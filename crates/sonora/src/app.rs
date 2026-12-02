@@ -297,6 +297,10 @@ pub struct Catalog {
     /// Artist-page filter, matched against album, EP, and single titles.
     pub(crate) release_query: String,
     pub(crate) release_query_for: String,
+    /// Artist editorial note expanded past the short preview.
+    pub(crate) artist_bio_open: bool,
+    /// Artist id the bio toggle belongs to; a different artist collapses it.
+    pub(crate) artist_bio_for: String,
     /// Track-title filter on the open album or EP.
     pub(crate) album_track_query: String,
     pub(crate) album_query_for: String,
@@ -1761,23 +1765,88 @@ impl SonoraApp {
             .show(ui, |ui| {
                 let mut run = false;
                 let mut hist: Option<SearchHistAct> = None;
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let button_w = 88.0;
-                    let field_w =
-                        (ui.available_width() - button_w - ui.spacing().item_spacing.x).max(40.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_input)
-                            .hint_text("Search songs, albums, playlists\u{2026}")
-                            .desired_width(field_w),
-                    );
+                // `horizontal` sizes to the controls. `with_layout` would
+                // take the whole panel, and a gap after that grows it forever.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let button_w = 104.0;
+                    let gap = 10.0;
+                    let field_w = (ui.available_width() - button_w - gap).max(160.0);
+                    // Pill chrome is margin plus the 1px stroke, on both sides.
+                    let content_w = (field_w - 26.0).max(100.0);
+                    let shown = egui::Frame::NONE
+                        .fill(c::PANEL2)
+                        .stroke(Stroke::new(1.0, c::LINE))
+                        .corner_radius(CornerRadius::from(20.0))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(content_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (icon_rect, _) =
+                                    ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                icons::search(ui.painter(), icon_rect, c::DIM);
+                                let reserve = if self.search_input.is_empty() {
+                                    0.0
+                                } else {
+                                    22.0 + 8.0
+                                };
+                                let edit_w = (ui.available_width() - reserve).max(48.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_input)
+                                        .hint_text("Search songs, albums, playlists\u{2026}")
+                                        .desired_width(edit_w)
+                                        .frame(egui::Frame::NONE)
+                                        .margin(Margin::symmetric(2, 2)),
+                                );
+                                if !self.search_input.is_empty()
+                                    && icons::button(
+                                        ui,
+                                        vec2(22.0, 22.0),
+                                        icons::close,
+                                        "Clear search",
+                                    )
+                                    .clicked()
+                                {
+                                    self.search_input.clear();
+                                    resp.request_focus();
+                                }
+                                resp
+                            })
+                            .inner
+                        });
+                    let edit = shown.inner;
+                    if edit.has_focus() {
+                        ui.painter().rect_stroke(
+                            shown.response.rect,
+                            CornerRadius::from(20.0),
+                            Stroke::new(1.5, c::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let search_btn = egui::Button::new(
+                        RichText::new("Search")
+                            .color(c::WHITE)
+                            .font(fonts::strong_font(14.0)),
+                    )
+                    .fill(c::ACCENT)
+                    .corner_radius(CornerRadius::from(20.0))
+                    .min_size(vec2(button_w, 40.0));
+                    if ui
+                        .add(search_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        run = true;
+                    }
                     // A click on a row blurs the field before this pass, so
                     // the list has to stay open from the previous frame or
                     // the click lands on nothing.
                     let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
                     if escape && self.search_history_open {
                         self.search_history_open = false;
-                        resp.surrender_focus();
-                    } else if resp.has_focus() && !self.search_history.is_empty() {
+                        edit.surrender_focus();
+                    } else if edit.has_focus() && !self.search_history.is_empty() {
                         self.search_history_open = true;
                     }
                     if self.search_history_open {
@@ -1785,7 +1854,7 @@ impl SonoraApp {
                         let typed = self.search_input.clone();
                         let mut open = self.search_history_open;
                         Self::show_search_history(
-                            &resp,
+                            &shown.response,
                             &history,
                             &typed,
                             &mut open,
@@ -1795,24 +1864,14 @@ impl SonoraApp {
                         );
                         self.search_history_open = open;
                     }
-                    if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
-                        run = true;
-                    }
-                    let search_btn = egui::Button::new(
-                        RichText::new("Search")
-                            .color(c::WHITE)
-                            .font(fonts::strong_font(14.0)),
-                    )
-                    .fill(c::ACCENT)
-                    .corner_radius(egui::CornerRadius::from(10.0))
-                    .min_size(vec2(0.0, 38.0));
-                    if ui.add(search_btn).clicked() {
+                    if edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
                         run = true;
                     }
                 });
 
-                // hairline under the bar
-                let r = ui.max_rect();
+                ui.add_space(12.0);
+                // hairline under the bar, below the gap
+                let r = ui.min_rect();
                 ui.painter().line_segment(
                     [
                         Pos2::new(r.left(), r.bottom() - 0.5),

@@ -85,6 +85,44 @@ pub fn art_url_capped(template: &str, size: u32, max_edge: Option<u32>) -> Optio
     )
 }
 
+/// Wide artwork URL. `{w}` and `{h}` stay independent so a header can ask
+/// for `1400x640` instead of the square crop [`art_url`] always requests.
+pub fn art_url_box(template: &str, width: u32, height: u32) -> Option<String> {
+    let template = template.trim();
+    if template.is_empty() {
+        return None;
+    }
+    if is_local_art(template) {
+        return Some(template.to_string());
+    }
+    let mut template = template.to_string();
+    if let Some(rest) = template.strip_prefix("//") {
+        template = format!("https://{rest}");
+    }
+    for (enc, plain) in [
+        ("%7Bw%7D", "{w}"),
+        ("%7BH%7D", "{h}"),
+        ("%7Bh%7D", "{h}"),
+        ("%7Bc%7D", "{c}"),
+        ("%7BC%7D", "{c}"),
+        ("%7Bf%7D", "{f}"),
+        ("%7BF%7D", "{f}"),
+        ("%7Bq%7D", "{q}"),
+    ] {
+        template = template.replace(enc, plain);
+    }
+    let w = width.max(1).to_string();
+    let h = height.max(1).to_string();
+    Some(
+        template
+            .replace("{w}", &w)
+            .replace("{h}", &h)
+            .replace("{c}", "bb")
+            .replace("{f}", "jpeg")
+            .replace("{q}", "60"),
+    )
+}
+
 /// One finished fetch: decoded pixels, or `None` on a failure (offline,
 /// non-image response …) — memoized so a broken URL is not retried
 /// every frame.
@@ -376,6 +414,33 @@ impl Covers {
         size: u32,
     ) -> Option<TextureHandle> {
         let url = art_url_capped(template, size, None)?;
+        self.fetch_tex(ctx, backend, template, url, size)
+    }
+
+    /// Non-square fetch. Header banners use this so a wide editorial still
+    /// is not center-cropped to a square before it is drawn.
+    pub fn get_box(
+        &mut self,
+        ctx: &egui::Context,
+        backend: &crate::backend::Backend,
+        template: &str,
+        width: u32,
+        height: u32,
+    ) -> Option<TextureHandle> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let url = art_url_box(template, width, height)?;
+        self.fetch_tex(ctx, backend, template, url, width.max(height))
+    }
+
+    fn fetch_tex(
+        &mut self,
+        ctx: &egui::Context,
+        backend: &crate::backend::Backend,
+        template: &str,
+        url: String,
+        size: u32,
+    ) -> Option<TextureHandle> {
         // The playlist grid (and every other list) asks for every card it
         // builds. `pump` runs before the next `begin_frame` clears pins,
         // so a cover requested this frame is still here next frame instead
