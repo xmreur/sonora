@@ -5272,6 +5272,12 @@ impl SonoraApp {
                 },
             );
         });
+        settings_toggle(
+            ui,
+            &mut self.settings.jam_notify_presence,
+            "Notify when people join or leave",
+            "A desktop notification. Off until you turn it on.",
+        );
         settings_sub(ui, "Discord");
         settings_toggle(
             ui,
