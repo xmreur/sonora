@@ -82,6 +82,17 @@ pub async fn send_notification(rep: &PlayerReport) {
     }
     let _ = n.show();
 }
+/// One-line desktop notification. Failures (no session bus, no daemon)
+/// are ignored; the caller already decided the user opted in.
+pub fn notify_text(summary: &str) {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return;
+    }
+    let mut n = notify_rust::Notification::new();
+    n.summary(summary).appname("Sonora");
+    let _ = n.show();
+}
 
 /// Poll player state and fire opt-in track notifications (Win/macOS; Linux uses MPRIS loop).
 #[cfg(any(windows, target_os = "macos"))]

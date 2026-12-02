@@ -401,6 +401,24 @@ impl SonoraApp {
         });
     }
 
+    fn note_presence(&self, next: &[Participant]) {
+        if !self.settings.jam_notify_presence {
+            return;
+        }
+        for change in presence_changes(&self.jam.participants, next) {
+            let summary = match change {
+                PresenceChange::Joined(name) => format!("{name} joined the jam"),
+                PresenceChange::Left(name) => format!("{name} left the jam"),
+            };
+            self.backend.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    shell::media_session::common::notify_text(&summary);
+                })
+                .await;
+            });
+        }
+    }
+
     fn on_jam_event(&mut self, ctx: &egui::Context, ev: JamEvent) {
         match ev {
             JamEvent::Connected {
@@ -481,6 +499,7 @@ impl SonoraApp {
                 rtt_ms,
             } => {
                 if !participants.is_empty() {
+                    self.note_presence(&participants);
                     self.jam.participants = participants;
                 }
                 self.jam.path = path;
@@ -543,6 +562,7 @@ impl SonoraApp {
         let previous = self.jam.anchor.clone();
         self.jam.last_revision = snap.revision;
         self.jam.guests_can_control = snap.guests_can_control;
+        self.note_presence(&snap.participants);
         self.jam.participants = snap.participants;
         self.jam.anchor = Some(snap.playback.clone());
         self.jam.took_over = true;
@@ -1093,6 +1113,43 @@ pub fn default_jam_name() -> String {
         .unwrap_or_else(|| "Listener".into())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PresenceChange {
+    Joined(String),
+    Left(String),
+}
+
+fn presence_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "Someone".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Joins and leaves since the last roster. An empty previous list is the
+/// room you just entered, not a burst of arrivals.
+fn presence_changes(previous: &[Participant], next: &[Participant]) -> Vec<PresenceChange> {
+    if previous.is_empty() {
+        return Vec::new();
+    }
+    let prev_ids: HashSet<&str> = previous.iter().map(|p| p.peer_id.as_str()).collect();
+    let next_ids: HashSet<&str> = next.iter().map(|p| p.peer_id.as_str()).collect();
+    let mut changes = Vec::new();
+    for person in next {
+        if !prev_ids.contains(person.peer_id.as_str()) {
+            changes.push(PresenceChange::Joined(presence_name(&person.name)));
+        }
+    }
+    for person in previous {
+        if !next_ids.contains(person.peer_id.as_str()) {
+            changes.push(PresenceChange::Left(presence_name(&person.name)));
+        }
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1334,5 +1391,38 @@ mod tests {
         assert!(track_from_entry(&only_local, &HashMap::new())
             .art_url
             .is_none());
+    }
+
+    #[test]
+    fn presence_changes_reports_joins_and_leaves_only() {
+        fn person(id: &str, name: &str) -> super::Participant {
+            super::Participant {
+                peer_id: id.into(),
+                name: name.into(),
+                host: false,
+            }
+        }
+        let host = person("h", "Ada");
+        let bea = person("b", "Bea");
+        let cy = person("c", "  ");
+        let room = vec![host.clone(), bea.clone()];
+
+        assert!(super::presence_changes(&[], std::slice::from_ref(&host)).is_empty());
+        assert!(super::presence_changes(&room, &[bea.clone(), host.clone()]).is_empty());
+        assert_eq!(
+            super::presence_changes(&room, &[host.clone(), bea.clone(), cy.clone()]),
+            vec![super::PresenceChange::Joined("Someone".into())]
+        );
+        assert_eq!(
+            super::presence_changes(&room, std::slice::from_ref(&host)),
+            vec![super::PresenceChange::Left("Bea".into())]
+        );
+        assert_eq!(
+            super::presence_changes(&[host.clone(), bea.clone()], &[host, cy]),
+            vec![
+                super::PresenceChange::Joined("Someone".into()),
+                super::PresenceChange::Left("Bea".into()),
+            ]
+        );
     }
 }

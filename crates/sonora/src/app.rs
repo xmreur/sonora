@@ -161,6 +161,10 @@ pub struct Settings {
     pub im_dim: f32,
     // Integrations
     pub notifications: bool,
+    /// Desktop notification when someone joins or leaves a jam.
+    /// Missing from older settings files, so it stays off.
+    #[serde(default)]
+    pub jam_notify_presence: bool,
     pub discord: bool,
     pub discord_app_id: String,
     // Debug
@@ -227,6 +231,7 @@ impl Default for Settings {
             im_blur: 24.0,
             im_dim: 55.0,
             notifications: false,
+            jam_notify_presence: false,
             discord: false,
             discord_app_id: String::new(),
             debug: false,
@@ -2863,6 +2868,11 @@ mod tests {
         assert!(Settings::default().check_updates);
         assert!(!settings.queue_open);
         assert!(!Settings::default().queue_open);
+        assert!(!settings.notifications);
+        assert!(!settings.jam_notify_presence);
+        assert!(!Settings::default().jam_notify_presence);
+        let jam_on: Settings = serde_json::from_str(r#"{"jam_notify_presence":true}"#).unwrap();
+        assert!(jam_on.jam_notify_presence);
         assert_eq!(settings.home_storefront, "");
         assert_eq!(Settings::default().home_storefront, "");
         let pinned: Settings = serde_json::from_str(r#"{"home_storefront":"jp"}"#).unwrap();

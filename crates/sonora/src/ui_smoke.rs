@@ -398,6 +398,7 @@ fn settings_page_lists_the_main_sections() {
     harness.get_by_label("Connect").click();
     harness.run_steps(2);
     harness.get_by_label("Let guests control playback");
+    harness.get_by_label("Notify when people join or leave");
     harness.get_by_label("Search");
 }
 
