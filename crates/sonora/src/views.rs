@@ -3263,17 +3263,17 @@ impl SonoraApp {
                     .color(c::TEXT),
             );
             let artist_name = album.artist.trim();
-            if !artist_name.is_empty() {
-                if widgets::name_link(
+            if !artist_name.is_empty()
+                && widgets::name_link(
                     ui,
                     artist_name,
                     fonts::body_font(15.0),
                     c::ACCENT2,
                     "Open artist",
-                ) {
-                    let ctx = ui.ctx().clone();
-                    self.open_artist_by_name(&ctx, artist_name);
-                }
+                )
+            {
+                let ctx = ui.ctx().clone();
+                self.open_artist_by_name(&ctx, artist_name);
             }
             let meta = album_meta(album, &detail.tracks);
             if !meta.is_empty() {
