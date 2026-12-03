@@ -1,6 +1,6 @@
 //! Application state and the persistent chrome (sidebar, top bar, player bar).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -139,6 +139,207 @@ fn default_tray_icon() -> bool {
     true
 }
 
+/// One rebindable shortcut. `keys` holds `egui::Key::name()` strings, so an
+/// unknown name in an old settings file simply never matches. Multiple keys
+/// are defaults only; capturing a new shortcut replaces them with one.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Binding {
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub command: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+}
+
+impl Binding {
+    fn new(key: egui::Key, m: egui::Modifiers) -> Self {
+        let key = key.name().to_string();
+        Self {
+            // `?` already carries its shift on most layouts; keeping the
+            // modifier would make the same shortcut fail on others.
+            shift: m.shift && !shift_is_symbol(&key),
+            command: m.command,
+            alt: m.alt,
+            keys: vec![key],
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.command {
+            parts.push(
+                if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                }
+                .to_string(),
+            );
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        parts.push(
+            self.keys
+                .iter()
+                .map(|k| key_label(k))
+                .collect::<Vec<_>>()
+                .join(" / "),
+        );
+        parts.join(" + ")
+    }
+}
+
+fn key_label(key: &str) -> &str {
+    match key {
+        "Left" => "←",
+        "Right" => "→",
+        "Up" => "↑",
+        "Down" => "↓",
+        _ => egui::Key::from_name(key)
+            .map(|k| k.symbol_or_name())
+            .unwrap_or(key),
+    }
+}
+
+/// Punctuation whose logical key already encodes the shifted character.
+fn shift_is_symbol(key: &str) -> bool {
+    matches!(
+        key,
+        "Questionmark"
+            | "Exclamationmark"
+            | "Colon"
+            | "Plus"
+            | "Pipe"
+            | "OpenCurlyBracket"
+            | "CloseCurlyBracket"
+    )
+}
+
+/// A command the user can bind to a key combination.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum Action {
+    PlayPause,
+    Previous,
+    Next,
+    SeekBack,
+    SeekForward,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    Shuffle,
+    Repeat,
+    Search,
+    ViewBrowse,
+    ViewPlaylists,
+    ViewDownloads,
+    ViewFiles,
+    ViewLyrics,
+    ViewSettings,
+    Back,
+    Queue,
+    Fullscreen,
+    Help,
+    Close,
+}
+
+impl Action {
+    pub(crate) const ALL: [Self; 22] = [
+        Self::PlayPause,
+        Self::Previous,
+        Self::Next,
+        Self::SeekBack,
+        Self::SeekForward,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::Mute,
+        Self::Shuffle,
+        Self::Repeat,
+        Self::Search,
+        Self::ViewBrowse,
+        Self::ViewPlaylists,
+        Self::ViewDownloads,
+        Self::ViewFiles,
+        Self::ViewLyrics,
+        Self::ViewSettings,
+        Self::Back,
+        Self::Queue,
+        Self::Fullscreen,
+        Self::Help,
+        Self::Close,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::PlayPause => "Play / pause",
+            Self::Previous => "Previous track",
+            Self::Next => "Next track",
+            Self::SeekBack => "Seek back 10 s",
+            Self::SeekForward => "Seek forward 10 s",
+            Self::VolumeUp => "Volume up 5%",
+            Self::VolumeDown => "Volume down 5%",
+            Self::Mute => "Mute / unmute",
+            Self::Shuffle => "Toggle shuffle",
+            Self::Repeat => "Cycle repeat mode",
+            Self::Search => "Focus search",
+            Self::ViewBrowse => "Go to Browse",
+            Self::ViewPlaylists => "Go to Playlists",
+            Self::ViewDownloads => "Go to Downloads",
+            Self::ViewFiles => "Go to Files",
+            Self::ViewLyrics => "Go to Lyrics",
+            Self::ViewSettings => "Go to Settings",
+            Self::Back => "Back",
+            Self::Queue => "Toggle queue",
+            Self::Fullscreen => "Toggle fullscreen",
+            Self::Help => "Keyboard shortcuts",
+            Self::Close => "Close topmost layer",
+        }
+    }
+}
+
+pub type KeyBindings = BTreeMap<Action, Binding>;
+
+fn default_binding(action: Action) -> Binding {
+    let b = |keys: &[egui::Key], command: bool, shift: bool, alt: bool| Binding {
+        keys: keys.iter().map(|k| k.name().to_string()).collect(),
+        command,
+        shift,
+        alt,
+    };
+    match action {
+        Action::PlayPause => b(&[egui::Key::Enter, egui::Key::Space], false, false, false),
+        Action::Previous => b(&[egui::Key::ArrowLeft], true, false, false),
+        Action::Next => b(&[egui::Key::ArrowRight], true, false, false),
+        Action::SeekBack => b(&[egui::Key::ArrowLeft], false, true, false),
+        Action::SeekForward => b(&[egui::Key::ArrowRight], false, true, false),
+        Action::VolumeUp => b(&[egui::Key::ArrowUp], false, false, false),
+        Action::VolumeDown => b(&[egui::Key::ArrowDown], false, false, false),
+        Action::Mute => b(&[egui::Key::M], false, false, false),
+        Action::Shuffle => b(&[egui::Key::S], false, false, false),
+        Action::Repeat => b(&[egui::Key::R], false, false, false),
+        Action::Search => b(&[egui::Key::Slash], false, false, false),
+        Action::ViewBrowse => b(&[egui::Key::Num1], true, false, false),
+        Action::ViewPlaylists => b(&[egui::Key::Num2], true, false, false),
+        Action::ViewDownloads => b(&[egui::Key::Num3], true, false, false),
+        Action::ViewFiles => b(&[egui::Key::Num4], true, false, false),
+        Action::ViewLyrics => b(&[egui::Key::Num5], true, false, false),
+        Action::ViewSettings => b(&[egui::Key::Num6], true, false, false),
+        Action::Back => b(&[egui::Key::ArrowLeft], false, false, true),
+        Action::Queue => b(&[egui::Key::Q], false, false, false),
+        Action::Fullscreen => b(&[egui::Key::F], false, false, false),
+        Action::Help => b(&[egui::Key::Questionmark], false, false, false),
+        Action::Close => b(&[egui::Key::Escape], false, false, false),
+    }
+}
+
 /// Container-level default: any field missing from the JSON falls back to
 /// [`Settings::default`] (old settings files stay forward-compatible).
 /// `check_updates` cannot rely on `bool`'s default (`false`): a settings
@@ -214,6 +415,9 @@ pub struct Settings {
     /// charts to that country's catalog. Missing from older settings files.
     #[serde(default)]
     pub home_storefront: String,
+    /// User shortcuts. Actions missing here use their defaults.
+    #[serde(default)]
+    pub keys: KeyBindings,
 }
 
 impl Default for Settings {
@@ -250,7 +454,40 @@ impl Default for Settings {
             jam_open: false,
             tray_icon: true,
             home_storefront: String::new(),
+            keys: KeyBindings::new(),
         }
+    }
+}
+
+impl Settings {
+    pub(crate) fn binding(&self, action: Action) -> Binding {
+        self.keys
+            .get(&action)
+            .filter(|b| !b.keys.is_empty())
+            .cloned()
+            .unwrap_or_else(|| default_binding(action))
+    }
+
+    /// Bind `action` unless another action already owns one of the keys.
+    pub(crate) fn bind(&mut self, action: Action, binding: Binding) -> Result<(), Action> {
+        if let Some(other) = Action::ALL
+            .iter()
+            .copied()
+            .find(|a| *a != action && self.binding(*a).overlaps(&binding))
+        {
+            return Err(other);
+        }
+        self.keys.insert(action, binding);
+        Ok(())
+    }
+}
+
+impl Binding {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.shift == other.shift
+            && self.alt == other.alt
+            && self.keys.iter().any(|k| other.keys.contains(k))
     }
 }
 
@@ -361,6 +598,8 @@ pub enum Dialog {
     ReleaseNotes {
         body: String,
     },
+    /// The `?` keyboard cheat sheet.
+    Shortcuts,
 }
 
 /// Sign-in state, mirrored into the sidebar and the account card.
@@ -484,6 +723,10 @@ pub(crate) enum Shelf {
     Songs,
 }
 
+fn search_id() -> egui::Id {
+    egui::Id::unique("sonora-search")
+}
+
 pub struct SonoraApp {
     pub view: View,
     /// Back-stack for detail pages (album/artist/playlist).
@@ -546,6 +789,10 @@ pub struct SonoraApp {
     pub(crate) library: LibraryUi,
     /// Live jam, if one is running. Idle until Start or Join.
     pub jam: crate::jam::JamUi,
+    /// Action whose shortcut button is waiting for a key press.
+    pub(crate) key_capture: Option<Action>,
+    /// Conflict message shown in the keyboard settings.
+    pub(crate) key_notice: Option<String>,
 }
 
 fn stamp() -> String {
@@ -777,6 +1024,8 @@ impl SonoraApp {
             update: UpdateUi::new(),
             library: LibraryUi::default(),
             jam: crate::jam::JamUi::default(),
+            key_capture: None,
+            key_notice: None,
         };
         app.log(format!("sonora {} — egui shell", env!("CARGO_PKG_VERSION")));
         // Session boot (old restoreSession): seed the gray set from the
@@ -1799,6 +2048,7 @@ impl SonoraApp {
                                 let edit_w = (ui.available_width() - reserve).max(48.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.search_input)
+                                        .id(search_id())
                                         .hint_text("Search songs, albums, playlists\u{2026}")
                                         .desired_width(edit_w)
                                         .frame(egui::Frame::NONE)
@@ -1846,12 +2096,9 @@ impl SonoraApp {
                     }
                     // A click on a row blurs the field before this pass, so
                     // the list has to stay open from the previous frame or
-                    // the click lands on nothing.
-                    let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-                    if escape && self.search_history_open {
-                        self.search_history_open = false;
-                        edit.surrender_focus();
-                    } else if edit.has_focus() && !self.search_history.is_empty() {
+                    // the click lands on nothing. Escape closes it in
+                    // `handle_keys` so one keypress only peels one layer.
+                    if edit.has_focus() && !self.search_history.is_empty() {
                         self.search_history_open = true;
                     }
                     if self.search_history_open {
@@ -2688,10 +2935,272 @@ impl SonoraApp {
         ctx.request_repaint();
     }
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.exit_fullscreen(ctx);
+    pub(crate) fn handle_keys(&mut self, ctx: &egui::Context) {
+        // A settings row is waiting for its new shortcut. Escape cancels;
+        // any other key is validated against the other actions.
+        if self.key_capture.is_some() && self.view != View::Settings {
+            self.key_capture = None;
+            self.key_notice = None;
         }
+        if let Some(action) = self.key_capture {
+            if Self::pressed_once(ctx, egui::Key::Escape) {
+                self.key_capture = None;
+                self.key_notice = None;
+            } else if let Some(binding) = Self::captured_binding(ctx) {
+                match self.settings.bind(action, binding) {
+                    Ok(()) => {
+                        self.key_capture = None;
+                        self.key_notice = None;
+                    }
+                    Err(other) => {
+                        self.key_notice = Some(format!(
+                            "That combination is already used by “{}”.",
+                            other.label()
+                        ));
+                    }
+                }
+            }
+            return;
+        }
+
+        let typing = ctx.text_edit_focused();
+        let any_focus = ctx.egui_wants_keyboard_input();
+
+        let close = self.settings.binding(Action::Close);
+        if Self::triggered(ctx, &close, false) {
+            if self.catalog.dialog.is_some() {
+                self.catalog.dialog = None;
+                Self::blur_focused(ctx);
+            } else if self.fullscreen {
+                self.exit_fullscreen(ctx);
+            } else if self.search_history_open {
+                self.search_history_open = false;
+                Self::blur_focused(ctx);
+            } else if typing {
+                Self::blur_focused(ctx);
+            } else if self.settings.queue_open || self.settings.jam_open {
+                self.settings.queue_open = false;
+                self.settings.jam_open = false;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if self.catalog.dialog.is_some() || typing {
+            return;
+        }
+
+        let mut hit = false;
+
+        let play = self.settings.binding(Action::PlayPause);
+        if !any_focus && Self::triggered(ctx, &play, false) {
+            self.on_play_pause(ctx);
+            hit = true;
+        }
+
+        let previous = self.settings.binding(Action::Previous);
+        if Self::triggered(ctx, &previous, true) {
+            self.on_prev(ctx);
+            hit = true;
+        }
+        let next = self.settings.binding(Action::Next);
+        if Self::triggered(ctx, &next, true) {
+            self.on_next(ctx);
+            hit = true;
+        }
+
+        let seek_back = self.settings.binding(Action::SeekBack);
+        if Self::triggered(ctx, &seek_back, true) {
+            self.seek_relative(ctx, -10_000);
+            hit = true;
+        }
+        let seek_forward = self.settings.binding(Action::SeekForward);
+        if Self::triggered(ctx, &seek_forward, true) {
+            self.seek_relative(ctx, 10_000);
+            hit = true;
+        }
+
+        if !any_focus {
+            let up = self.settings.binding(Action::VolumeUp);
+            if Self::triggered(ctx, &up, true) {
+                self.settings.volume = (self.settings.volume + 5.0).clamp(0.0, 100.0);
+                hit = true;
+            }
+            let down = self.settings.binding(Action::VolumeDown);
+            if Self::triggered(ctx, &down, true) {
+                self.settings.volume = (self.settings.volume - 5.0).clamp(0.0, 100.0);
+                hit = true;
+            }
+        }
+
+        let mute = self.settings.binding(Action::Mute);
+        if Self::triggered(ctx, &mute, false) {
+            self.toggle_mute();
+            hit = true;
+        }
+        let shuffle = self.settings.binding(Action::Shuffle);
+        if Self::triggered(ctx, &shuffle, false) {
+            let on = !self.settings.shuffle;
+            self.set_shuffle(on);
+            hit = true;
+        }
+        let repeat = self.settings.binding(Action::Repeat);
+        if Self::triggered(ctx, &repeat, false) {
+            self.cycle_mode();
+            hit = true;
+        }
+
+        let fullscreen = self.settings.binding(Action::Fullscreen);
+        if Self::triggered(ctx, &fullscreen, false) {
+            self.toggle_fullscreen(ctx);
+            hit = true;
+        }
+        // The overlay owns the screen; only transport keys work there.
+        if self.fullscreen {
+            if hit {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let search = self.settings.binding(Action::Search);
+        if Self::triggered(ctx, &search, true) {
+            self.focus_search(ctx);
+            hit = true;
+        }
+
+        for (action, view) in [
+            (Action::ViewBrowse, View::Browse),
+            (Action::ViewPlaylists, View::Playlists),
+            (Action::ViewDownloads, View::Downloads),
+            (Action::ViewFiles, View::Files),
+            (Action::ViewLyrics, View::Lyrics),
+            (Action::ViewSettings, View::Settings),
+        ] {
+            let binding = self.settings.binding(action);
+            if Self::triggered(ctx, &binding, true) {
+                self.go(view);
+                hit = true;
+            }
+        }
+
+        let queue = self.settings.binding(Action::Queue);
+        if Self::triggered(ctx, &queue, false) {
+            self.toggle_queue_drawer();
+            hit = true;
+        }
+        let back = self.settings.binding(Action::Back);
+        if Self::triggered(ctx, &back, false) {
+            self.back();
+            hit = true;
+        }
+        let help = self.settings.binding(Action::Help);
+        if Self::triggered(ctx, &help, false) {
+            self.catalog.dialog = Some(Dialog::Shortcuts);
+            hit = true;
+        }
+        if hit {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Whether `binding` was pressed this frame.
+    fn triggered(ctx: &egui::Context, binding: &Binding, repeat: bool) -> bool {
+        ctx.input(|i| {
+            i.events.iter().any(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: r,
+                    modifiers,
+                    ..
+                } => {
+                    (repeat || !r)
+                        && modifiers.command == binding.command
+                        && modifiers.alt == binding.alt
+                        && binding.keys.iter().any(|k| {
+                            key.name() == k
+                                && (modifiers.shift && !shift_is_symbol(k)) == binding.shift
+                        })
+                }
+                _ => false,
+            })
+        })
+    }
+
+    /// The first non-repeat key pressed this frame, with its modifiers.
+    fn captured_binding(ctx: &egui::Context) -> Option<Binding> {
+        ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => Some(Binding::new(*key, *modifiers)),
+                _ => None,
+            })
+        })
+    }
+
+    /// First press only, ignoring OS key repeats.
+    fn pressed_once(ctx: &egui::Context, key: egui::Key) -> bool {
+        ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: k,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } if *k == key
+                )
+            })
+        })
+    }
+
+    /// Focus the top-bar search field and select whatever is in it.
+    fn focus_search(&mut self, ctx: &egui::Context) {
+        let id = search_id();
+        if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ctx, id) {
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::select_all_str(
+                    &self.search_input,
+                )));
+            state.store(ctx, id);
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    pub(crate) fn blur_focused(ctx: &egui::Context) {
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+
+    pub(crate) fn toggle_mute(&mut self) {
+        if self.settings.volume > 0.0 {
+            self.player.mute_restore = Some(self.settings.volume);
+            self.settings.volume = 0.0;
+        } else {
+            self.settings.volume = self.player.mute_restore.take().unwrap_or(80.0);
+        }
+    }
+
+    /// Seek by `delta_ms`, clamped to the current track.
+    pub(crate) fn seek_relative(&mut self, ctx: &egui::Context, delta_ms: i64) {
+        let duration = match &self.player.report {
+            Some(r) if r.track_id.is_some() => r.duration_ms,
+            _ => self.player.restored.map(|(_, d)| d).unwrap_or(0),
+        };
+        if duration == 0 {
+            return;
+        }
+        let pos = self.player.clock.est().min(duration);
+        let target = (pos as i64 + delta_ms).clamp(0, duration as i64) as u64;
+        self.on_seek(ctx, target);
     }
 }
 
@@ -2856,7 +3365,7 @@ fn section_line(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImBg, Settings, SonoraApp};
+    use super::{default_binding, Action, Binding, ImBg, Settings, SonoraApp};
 
     #[test]
     fn omitted_update_fields_keep_auto_check_on() {
@@ -2877,6 +3386,48 @@ mod tests {
         assert_eq!(Settings::default().home_storefront, "");
         let pinned: Settings = serde_json::from_str(r#"{"home_storefront":"jp"}"#).unwrap();
         assert_eq!(pinned.home_storefront, "jp");
+    }
+
+    #[test]
+    fn keybindings_fall_back_and_reject_conflicts() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.binding(Action::PlayPause),
+            default_binding(Action::PlayPause)
+        );
+        let play = default_binding(Action::PlayPause);
+        assert!(play.keys.contains(&"Enter".to_string()));
+        assert!(play.keys.contains(&"Space".to_string()));
+
+        let space = Binding {
+            keys: vec!["Space".to_string()],
+            command: false,
+            shift: false,
+            alt: false,
+        };
+        assert_eq!(settings.bind(Action::Mute, space), Err(Action::PlayPause));
+
+        let mute = settings.binding(Action::Mute);
+        assert_eq!(settings.bind(Action::PlayPause, mute), Err(Action::Mute));
+
+        let p = Binding {
+            keys: vec!["P".to_string()],
+            command: false,
+            shift: false,
+            alt: false,
+        };
+        assert_eq!(settings.bind(Action::PlayPause, p.clone()), Ok(()));
+        assert_eq!(settings.binding(Action::PlayPause), p);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.binding(Action::PlayPause), p);
+
+        settings.keys.clear();
+        assert_eq!(
+            settings.binding(Action::PlayPause),
+            default_binding(Action::PlayPause)
+        );
     }
 
     #[test]

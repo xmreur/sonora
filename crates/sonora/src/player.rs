@@ -569,6 +569,8 @@ pub struct PlayerUi {
     discord_at: Option<Instant>,
     discord_key: Option<(String, bool)>,
     pub volume_applied: f32,
+    /// Volume to restore after a mute (`M`).
+    pub(crate) mute_restore: Option<f32>,
     notifications_applied: bool,
     discord_applied: bool,
     discord_app_id_applied: String,
@@ -617,6 +619,7 @@ impl Default for PlayerUi {
             discord_at: None,
             discord_key: None,
             volume_applied: f32::NAN,
+            mute_restore: None,
             notifications_applied: false,
             discord_applied: false,
             discord_app_id_applied: String::new(),
@@ -3283,6 +3286,129 @@ pub(crate) mod tests {
         assert!(app.settings.shuffle);
         app.set_shuffle(false);
         assert!(!app.settings.shuffle);
+    }
+
+    #[test]
+    fn mute_toggles_and_restores_volume() {
+        let mut app = test_app();
+        app.settings.volume = 65.0;
+        app.toggle_mute();
+        assert_eq!(app.settings.volume, 0.0);
+        assert_eq!(app.player.mute_restore, Some(65.0));
+        app.toggle_mute();
+        assert_eq!(app.settings.volume, 65.0);
+        assert_eq!(app.player.mute_restore, None);
+    }
+
+    #[test]
+    fn relative_seek_stops_at_track_bounds() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.player.restored = Some((5_000, 10_000));
+        app.player.clock.seed(5_000, 10_000);
+        app.seek_relative(&ctx, -9_000);
+        assert_eq!(app.player.clock.est(), 0);
+        app.player.restored = Some((5_000, 10_000));
+        app.player.clock.seed(5_000, 10_000);
+        app.seek_relative(&ctx, 9_000);
+        assert_eq!(app.player.clock.est(), 10_000);
+    }
+
+    #[test]
+    fn keyboard_navigation_and_help_shortcuts() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(key(egui::Key::Num6, egui::Modifiers::COMMAND), |ui| {
+            app.handle_keys(ui.ctx())
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.view, crate::app::View::Settings);
+
+        // A remapped shortcut takes over; the old key stops working.
+        app.view = crate::app::View::Browse;
+        app.settings.keys.insert(
+            crate::app::Action::ViewSettings,
+            crate::app::Binding {
+                keys: vec!["9".to_string()],
+                command: true,
+                shift: false,
+                alt: false,
+            },
+        );
+        let mut out = ctx.run_ui(key(egui::Key::Num6, egui::Modifiers::COMMAND), |ui| {
+            app.handle_keys(ui.ctx())
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.view, crate::app::View::Browse);
+        let mut out = ctx.run_ui(key(egui::Key::Num9, egui::Modifiers::COMMAND), |ui| {
+            app.handle_keys(ui.ctx())
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.view, crate::app::View::Settings);
+
+        let mut out = ctx.run_ui(key(egui::Key::Questionmark, egui::Modifiers::SHIFT), |ui| {
+            app.handle_keys(ui.ctx())
+        });
+        out.textures_delta.clear();
+        assert!(matches!(
+            app.catalog.dialog,
+            Some(crate::app::Dialog::Shortcuts)
+        ));
+    }
+
+    #[test]
+    fn key_capture_rebinds_and_reports_conflicts() {
+        let mut app = test_app();
+        app.view = crate::app::View::Settings;
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+
+        app.key_capture = Some(crate::app::Action::PlayPause);
+        let mut out = ctx.run_ui(key(egui::Key::P, egui::Modifiers::NONE), |ui| {
+            app.handle_keys(ui.ctx())
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            app.settings.binding(crate::app::Action::PlayPause).keys,
+            vec!["P".to_string()]
+        );
+        assert_eq!(app.key_capture, None);
+
+        // M belongs to Mute: the capture stays open and says why.
+        app.key_capture = Some(crate::app::Action::PlayPause);
+        let mut out = ctx.run_ui(key(egui::Key::M, egui::Modifiers::NONE), |ui| {
+            app.handle_keys(ui.ctx())
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.key_capture, Some(crate::app::Action::PlayPause));
+        assert!(app.key_notice.as_deref().unwrap().contains("Mute"));
     }
 
     #[test]

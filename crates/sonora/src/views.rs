@@ -17,7 +17,7 @@ use apple_music_core::storefronts;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, Ui};
 use shell::jam::{JamRole, PathKind};
 
-use crate::app::{Dialog, FsLayout, ImBg, ImCover, ImLayout, Shelf, SonoraApp, View};
+use crate::app::{Action, Dialog, FsLayout, ImBg, ImCover, ImLayout, Shelf, SonoraApp, View};
 use crate::fonts;
 use crate::icons;
 use crate::lyrics::{LineClass, LyricEngine, LyricState, Side};
@@ -685,15 +685,17 @@ enum SettingsSection {
     Library,
     Screen,
     General,
+    Keyboard,
     Connect,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Account,
         Self::Library,
         Self::Screen,
         Self::General,
+        Self::Keyboard,
         Self::Connect,
     ];
 
@@ -703,6 +705,7 @@ impl SettingsSection {
             Self::Library => "Library",
             Self::Screen => "Screen",
             Self::General => "General",
+            Self::Keyboard => "Keyboard",
             Self::Connect => "Connect",
         }
     }
@@ -4243,10 +4246,42 @@ impl SonoraApp {
                         }
                     });
             }
+            Dialog::Shortcuts => {
+                egui::Window::new("Keyboard shortcuts")
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(480.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("keymap")
+                                    .num_columns(2)
+                                    .spacing([24.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for action in Action::ALL {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    self.settings.binding(action).label(),
+                                                )
+                                                .monospace()
+                                                .color(c::TEXT),
+                                            );
+                                            ui.label(action.label());
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        if ui.button("Close").clicked() {
+                            cancelled = true;
+                        }
+                    });
+            }
         }
 
         if !open || cancelled || confirmed {
             self.catalog.dialog = None;
+            Self::blur_focused(ctx);
         }
     }
 
@@ -4803,7 +4838,8 @@ impl SonoraApp {
     pub fn render_settings(&mut self, ui: &mut Ui) {
         widgets::h2(ui, "Settings");
         ui.add_space(12.0);
-        let mut section = settings_section(ui);
+        let previous = settings_section(ui);
+        let mut section = previous;
         let height = (ui.clip_rect().bottom() - ui.cursor().top()).clamp(360.0, 900.0);
         let full = ui.available_width();
         ui.allocate_ui_with_layout(
@@ -4857,11 +4893,16 @@ impl SonoraApp {
                                         SettingsSection::Library => self.settings_library(ui),
                                         SettingsSection::Screen => self.settings_screen(ui),
                                         SettingsSection::General => self.settings_general(ui),
+                                        SettingsSection::Keyboard => self.settings_keys(ui),
                                         SettingsSection::Connect => self.settings_connect(ui),
                                     }
                                 });
                             });
                     });
+                if section != previous {
+                    self.key_capture = None;
+                    self.key_notice = None;
+                }
                 set_settings_section(ui, section);
             },
         );
@@ -5232,6 +5273,55 @@ impl SonoraApp {
                 },
             );
         });
+    }
+
+    fn settings_keys(&mut self, ui: &mut Ui) {
+        settings_title(ui, "Keyboard");
+        dim_note(
+            ui,
+            "Click a shortcut, then press the keys you want. Esc cancels.",
+        );
+        ui.add_space(12.0);
+        if let Some(note) = &self.key_notice {
+            ui.label(RichText::new(note).size(12.0).color(c::ACCENT));
+            ui.add_space(8.0);
+        }
+        for action in Action::ALL {
+            let binding = self.settings.binding(action);
+            let capturing = self.key_capture == Some(action);
+            let mut clicked = false;
+            settings_row(ui, |ui| {
+                settings_columns(
+                    ui,
+                    |ui| {
+                        ui.label(RichText::new(action.label()).size(14.0).color(c::TEXT));
+                        if capturing {
+                            dim_note(ui, "Press a key…");
+                        }
+                    },
+                    |ui| {
+                        let text = if capturing {
+                            "Press a key…".to_string()
+                        } else {
+                            binding.label()
+                        };
+                        if press(ui, quiet_button(&text)).clicked() {
+                            clicked = true;
+                        }
+                    },
+                );
+            });
+            if clicked {
+                self.key_capture = Some(action);
+                self.key_notice = None;
+            }
+        }
+        ui.add_space(8.0);
+        if press(ui, quiet_button("Reset to defaults")).clicked() {
+            self.settings.keys.clear();
+            self.key_capture = None;
+            self.key_notice = None;
+        }
     }
 
     fn settings_connect(&mut self, ui: &mut Ui) {

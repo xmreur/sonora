@@ -379,7 +379,9 @@ fn settings_page_lists_the_main_sections() {
             app
         });
     harness.run_steps(2);
-    for label in ["Account", "Library", "Screen", "General", "Connect"] {
+    for label in [
+        "Account", "Library", "Screen", "General", "Keyboard", "Connect",
+    ] {
         harness.get_by_label(label);
     }
     harness.get_by_label("Sign in with Apple Music");
@@ -395,6 +397,10 @@ fn settings_page_lists_the_main_sections() {
     harness.get_by_label("General").click();
     harness.run_steps(2);
     harness.get_by_label("Check for updates automatically");
+    harness.get_by_label("Keyboard").click();
+    harness.run_steps(2);
+    harness.get_by_label("Play / pause");
+    harness.get_by_label("Reset to defaults");
     harness.get_by_label("Connect").click();
     harness.run_steps(2);
     harness.get_by_label("Let guests control playback");
