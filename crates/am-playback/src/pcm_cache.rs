@@ -139,9 +139,12 @@ pub fn duration_ms(adam_id: &str) -> Option<u64> {
 }
 
 /// Read `frames` of interleaved s16 starting at `start_frame`. Short reads
-/// are truncated (end of a growing part file). The bytes land in `out` and
-/// are dropped from the page cache so the rest of the song does not sit in
-/// RSS.
+/// are truncated (end of a growing part file). The bytes land in `out`.
+///
+/// Pages are deliberately left in the page cache: playback streams the file
+/// sequentially and replays/seeks/loudness reads touch the same pages again.
+/// Evicting them turns every one of those into disk I/O — and a stall on the
+/// audio path is an underrun. Clean page cache is reclaimable by the kernel.
 pub fn read_at(
     file: &mut std::fs::File,
     channels: u16,
@@ -172,7 +175,6 @@ pub fn read_at(
         .map_err(|e| PlaybackError::Audio(format!("pcm cache: read ({e})")))?;
     let got = n / 2;
     pcm.truncate(got);
-    dontneed_range(file, byte_off as i64, n as i64);
     Ok(pcm)
 }
 
@@ -271,11 +273,6 @@ impl PartWriter {
         let bytes_on_disk = HEADER_LEN + bytes;
         let _ = std::fs::rename(&part, final_path(&id));
         eprintln!("sonora native: pcm file cached {id} ({bytes_on_disk} bytes)");
-        // Same drop-behind for the just-written pages (replay re-reads from
-        // disk at budgeted file-hit latency).
-        if let Ok(f) = std::fs::File::open(final_path(&id)) {
-            dontneed(&f);
-        }
         evict_old(Some(&id));
         Ok(bytes_on_disk)
     }
@@ -294,32 +291,21 @@ fn abort(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Advise the kernel we won't re-read these pages soon (bulk sequential
-/// file access otherwise sits in page cache counting toward RSS until
-/// memory pressure reclaims it). Best-effort; Linux-only.
+/// Advise the kernel we won't re-read these pages soon. Used for the
+/// encrypted-track download cache; decoded PCM playback does NOT call this
+/// (see [`read_at`]). Best-effort; Linux-only.
 #[cfg(target_os = "linux")]
 fn dontneed(file: &std::fs::File) {
-    dontneed_range(file, 0, 0);
-}
-
-#[cfg(target_os = "linux")]
-fn dontneed_range(file: &std::fs::File, offset: i64, len: i64) {
     use std::os::unix::io::AsRawFd;
     // SAFETY: fd is a valid open file; DONTNEED only affects clean page
     // cache and is advisory — safe on any file.
     unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
     }
 }
 
-/// Advise the kernel we won't re-read these pages soon (bulk sequential
-/// file access otherwise sits in page cache counting toward RSS until
-/// memory pressure reclaims it). Best-effort; Linux-only.
 #[cfg(not(target_os = "linux"))]
 fn dontneed(_file: &std::fs::File) {}
-
-#[cfg(not(target_os = "linux"))]
-fn dontneed_range(_file: &std::fs::File, _offset: i64, _len: i64) {}
 
 /// Drop a path's pages from page cache (bulk cache IO shouldn't inflate
 /// RSS until memory pressure). Best-effort; Linux-only under the hood.
@@ -365,9 +351,6 @@ pub fn load(adam_id: &str) -> Result<Decoded> {
     if file.read(&mut tail).unwrap_or(0) != 0 {
         return Err(PlaybackError::Audio("pcm cache: trailing data".into()));
     }
-    // Bulk sequential read done: drop the pages so a 100MB file hit doesn't
-    // sit in page cache doubling its RSS cost (heap copy remains).
-    dontneed(&file);
     Ok(Decoded {
         pcm,
         rate: meta.rate,

@@ -24,6 +24,14 @@ fn audible(stream_dead: bool, paused: bool, queue_empty: bool, allow_empty: bool
     !stream_dead && !paused && (!queue_empty || allow_empty)
 }
 
+/// Whether a cpal stream error means the device can never produce samples
+/// again. An xrun (`BufferUnderrun`) is recovered in place by cpal — it is
+/// an audible glitch, not a dead sink — so treating it as fatal used to
+/// freeze playback (and the clock) after a single missed buffer.
+fn stream_fatal(err: &rodio::cpal::StreamError) -> bool {
+    !matches!(err, rodio::cpal::StreamError::BufferUnderrun)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NativeStatus {
     pub playing: bool,
@@ -646,9 +654,14 @@ pub fn rms_i16(pcm: &[i16]) -> f32 {
 /// position is not relative to the new offset.
 const SINGLE_SETTLE_MS: u64 = 200;
 
-/// How much decoded audio a file-backed source keeps resident. Refilled
-/// from disk when the mixer drains it. Stereo 44.1 kHz s16 is ~0.7 MB.
-const WINDOW_SECS: u64 = 4;
+/// How much decoded audio each read of a file-backed source pulls in.
+/// Stereo 44.1 kHz s16 is ~0.35 MB.
+const WINDOW_SECS: u64 = 2;
+
+/// Chunks the reader thread keeps queued ahead of the device callback
+/// (~8s). It blocks once the queue is full, so it stays exactly this far
+/// ahead instead of loading the whole song.
+const READ_AHEAD: usize = 4;
 
 /// Position of a fully-decoded source. `raw_ms` is rodio's `get_pos`, which
 /// counts from the start of the queued window. A seek rebuilds that window
@@ -763,20 +776,30 @@ impl rodio::Source for SharedPcm {
     }
 }
 
-/// File-backed PCM source. Holds one [`WINDOW_SECS`] window and refills it
-/// from `file`; the rest of the song stays on disk.
+/// File-backed PCM source. The device callback never touches the disk: a
+/// reader thread keeps [`READ_AHEAD`] chunks of [`WINDOW_SECS`] queued and
+/// the callback only pops samples. A read that falls behind degrades to
+/// silence for that tick instead of blocking the output and causing an
+/// ALSA underrun (which kills the whole stream).
 struct FilePcm {
-    file: std::fs::File,
+    path: PathBuf,
     rate: u32,
     channels: u16,
-    /// First frame this source emits.
+    /// First frame this source emits (its window start).
     start_frame: u64,
     /// Exclusive end frame.
     end_frame: u64,
-    /// Next frame to read when `buf` runs dry.
-    next_frame: u64,
+    /// Samples this source can still emit from its current start. Shrinks
+    /// after a seek so `current_span_len` stays exact.
+    span_samples: u64,
+    /// Samples already emitted from buffers the mixer has drained.
+    emitted: u64,
+    /// Chunk the callback is reading right now.
     buf: Vec<i16>,
     pos: usize,
+    /// Prefetched chunks; `None` once the reader has finished.
+    rx: Option<std::sync::mpsc::Receiver<Vec<i16>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FilePcm {
@@ -789,18 +812,26 @@ impl FilePcm {
     ) -> Result<Self> {
         let file = std::fs::File::open(path)
             .map_err(|e| PlaybackError::Audio(format!("pcm open: {e}")))?;
-        let mut src = Self {
-            file,
-            rate: rate.max(1),
-            channels: channels.max(1),
+        let rate = rate.max(1);
+        let channels = channels.max(1);
+        let end_frame = end_frame.max(start_frame);
+        let (rx, reader) = spawn_reader(file, rate, channels, start_frame, end_frame);
+        // Prime the first chunk here (UI/seek thread), so playback starts
+        // with audio instead of a callback tick of silence.
+        let buf = rx.recv().unwrap_or_default();
+        Ok(Self {
+            path: path.to_path_buf(),
+            rate,
+            channels,
             start_frame,
-            end_frame: end_frame.max(start_frame),
-            next_frame: start_frame,
-            buf: Vec::new(),
+            end_frame,
+            span_samples: (end_frame - start_frame) * channels as u64,
+            emitted: 0,
+            buf,
             pos: 0,
-        };
-        src.fill();
-        Ok(src)
+            rx: Some(rx),
+            reader: Some(reader),
+        })
     }
 
     /// Part path first (still being written), then the renamed final file
@@ -817,46 +848,125 @@ impl FilePcm {
         })
     }
 
-    fn fill(&mut self) {
-        if self.next_frame >= self.end_frame {
-            self.buf.clear();
-            self.pos = 0;
-            return;
+    /// Drop the old reader and prefetch again from `frame`.
+    fn restart(&mut self, frame: u64) {
+        // Closing the queue unblocks a reader waiting to send.
+        self.rx = None;
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
         }
-        let want = self.rate as u64 * WINDOW_SECS;
-        let frames = want.min(self.end_frame - self.next_frame);
-        let pcm = crate::pcm_cache::read_at(&mut self.file, self.channels, self.next_frame, frames)
-            .unwrap_or_default();
-        let got = pcm.len() as u64 / self.channels as u64;
-        self.next_frame += got;
-        self.buf = pcm;
+        self.buf.clear();
         self.pos = 0;
-        if got == 0 {
-            // Truncated or done. Stop the source instead of spinning.
-            self.next_frame = self.end_frame;
+        self.emitted = 0;
+        self.span_samples = self.end_frame.saturating_sub(frame) * self.channels as u64;
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        let (rx, reader) = spawn_reader(file, self.rate, self.channels, frame, self.end_frame);
+        if let Ok(buf) = rx.recv() {
+            self.buf = buf;
         }
+        self.rx = Some(rx);
+        self.reader = Some(reader);
     }
 
     fn remaining_samples(&self) -> usize {
-        let ch = self.channels as usize;
-        let after = self.end_frame.saturating_sub(self.next_frame) as usize * ch;
-        self.buf.len().saturating_sub(self.pos) + after
+        self.span_samples
+            .saturating_sub(self.emitted + self.pos as u64) as usize
     }
+
+    /// Block-free: takes the next queued chunk, or silence if the reader
+    /// has not caught up yet. Returns `None` only once the reader is done.
+    fn next_sample(&mut self) -> Option<i16> {
+        loop {
+            if let Some(&v) = self.buf.get(self.pos) {
+                self.pos += 1;
+                return Some(v);
+            }
+            if !self.buf.is_empty() {
+                self.emitted += self.buf.len() as u64;
+                self.buf.clear();
+                self.pos = 0;
+            }
+            let rx = self.rx.as_ref()?;
+            match rx.try_recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Some(0),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Test-only: wait for the reader to finish so a non-real-time
+    /// consumer cannot outrun the prefetch. Only safe when the queue can
+    /// hold everything left (small test files).
+    #[cfg(test)]
+    fn wait_prefetch(&mut self) {
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for FilePcm {
+    fn drop(&mut self) {
+        // Closing the queue makes a reader blocked on `send` exit on its
+        // own. Deliberately no join: this can run on the device callback,
+        // which must never wait for disk I/O.
+        self.rx = None;
+        drop(self.reader.take());
+    }
+}
+
+/// Read `[from, end)` sequentially on a background thread, sending chunks
+/// through a bounded queue. Errors and short files end the source.
+fn spawn_reader(
+    mut file: std::fs::File,
+    rate: u32,
+    channels: u16,
+    from: u64,
+    end: u64,
+) -> (
+    std::sync::mpsc::Receiver<Vec<i16>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(READ_AHEAD);
+    let chunk_frames = (rate as u64 * WINDOW_SECS).max(1);
+    let handle = std::thread::Builder::new()
+        .name("pcm-read".into())
+        .spawn(move || {
+            let ch = channels.max(1) as u64;
+            let mut next = from;
+            while next < end {
+                let frames = chunk_frames.min(end - next);
+                let Ok(pcm) = crate::pcm_cache::read_at(&mut file, channels, next, frames) else {
+                    break;
+                };
+                let got = pcm.len() as u64 / ch;
+                if got == 0 {
+                    break;
+                }
+                next += got;
+                if tx.send(pcm).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn pcm reader thread");
+    (rx, handle)
 }
 
 impl Iterator for FilePcm {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        if self.pos >= self.buf.len() {
-            self.fill();
-            if self.buf.is_empty() {
-                return None;
-            }
-        }
-        let v = self.buf[self.pos] as f32 / 32768.0;
-        self.pos += 1;
-        Some(v)
+        self.next_sample().map(|v| v as f32 / 32768.0)
     }
 }
 
@@ -886,10 +996,7 @@ impl rodio::Source for FilePcm {
     fn try_seek(&mut self, pos: Duration) -> std::result::Result<(), rodio::source::SeekError> {
         let rel = (pos.as_secs_f64() * self.rate as f64) as u64;
         let frame = self.start_frame.saturating_add(rel).min(self.end_frame);
-        self.next_frame = frame;
-        self.buf.clear();
-        self.pos = 0;
-        self.fill();
+        self.restart(frame);
         Ok(())
     }
 }
@@ -983,7 +1090,9 @@ impl NativeEngine {
                 builder
                     .with_error_callback(move |err| {
                         eprintln!("audio stream error: {err}");
-                        flag.store(true, Ordering::Relaxed);
+                        if stream_fatal(&err) {
+                            flag.store(true, Ordering::Relaxed);
+                        }
                     })
                     .open_stream()
             })
@@ -1286,7 +1395,11 @@ impl NativeEngine {
             .lock()
             .map(|g| match g.as_ref() {
                 Some(Current::File { rate, channels, .. }) => {
-                    let samples = (*rate as usize) * (*channels as usize) * WINDOW_SECS as usize;
+                    // One chunk on the callback plus the reader's queue.
+                    let samples = (*rate as usize)
+                        * (*channels as usize)
+                        * WINDOW_SECS as usize
+                        * (READ_AHEAD + 1);
                     (1, samples * std::mem::size_of::<i16>())
                 }
                 Some(Current::Prog(p)) => (
@@ -1623,6 +1736,43 @@ mod tests {
     }
 
     #[test]
+    fn xrun_is_not_a_dead_stream() {
+        use rodio::cpal::StreamError;
+        // cpal recovers an xrun in place; only a lost/invalid stream ends
+        // playback. (A recoverable glitch used to freeze the whole track.)
+        assert!(!stream_fatal(&StreamError::BufferUnderrun));
+        assert!(stream_fatal(&StreamError::DeviceNotAvailable));
+        assert!(stream_fatal(&StreamError::StreamInvalidated));
+    }
+
+    #[test]
+    fn file_pcm_yields_silence_while_the_reader_is_behind() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(1);
+        let mut src = FilePcm {
+            path: PathBuf::new(),
+            rate: 8_000,
+            channels: 1,
+            start_frame: 0,
+            end_frame: 8_000,
+            span_samples: 8_000,
+            emitted: 0,
+            buf: Vec::new(),
+            pos: 0,
+            rx: Some(rx),
+            reader: None,
+        };
+        // Nothing queued yet, reader still alive: a missed tick is silence,
+        // never a block (that was the device underrun) and never EOF.
+        assert_eq!(src.next(), Some(0.0));
+        assert_eq!(src.next(), Some(0.0));
+        tx.send(vec![1000]).unwrap();
+        drop(tx);
+        assert!(src.next().unwrap() > 0.0);
+        // Queue drained and the reader is done: the track really ends.
+        assert_eq!(src.next(), None);
+    }
+
+    #[test]
     fn chunk_helpers() {
         // locate: boundaries belong to the next chunk.
         let cum = [10_000, 21_000, 33_000];
@@ -1711,20 +1861,44 @@ mod tests {
     #[test]
     fn file_pcm_refills_without_keeping_the_song() {
         let id = format!("test-window-{}", std::process::id());
-        // 5s mono @ 8 kHz. The source window is 4s, so playback has to refill.
+        // 5s mono @ 8 kHz. One window is 2s, so playback has to refill.
         let frames = 8_000 * 5;
         let src: Vec<f32> = (0..frames).map(|i| (i % 1000) as f32 / 32768.0).collect();
         let mut w = crate::pcm_cache::PartWriter::create(&id, 1, 8_000, 1).unwrap();
         w.append(&src).unwrap();
         w.finish().unwrap();
         let path = crate::pcm_cache::final_path(&id);
-        let played = FilePcm::open(&path, 8_000, 1, 0, frames as u64).unwrap();
-        assert!(played.buf.len() <= 8_000 * 4);
-        assert!(played.buf.len() > 8_000);
+        let mut played = FilePcm::open(&path, 8_000, 1, 0, frames as u64).unwrap();
+        // The first window is primed synchronously; the rest is prefetched.
+        assert!(!played.buf.is_empty());
+        assert!(played.buf.len() <= 8_000 * WINDOW_SECS as usize);
+        played.wait_prefetch();
         let got: Vec<f32> = played.collect();
         assert_eq!(got.len(), frames);
         assert!((got[0] - src[0]).abs() < 1e-6);
         assert!((got[frames - 1] - src[frames - 1]).abs() < 1.0 / 32768.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn file_pcm_seek_restarts_the_reader_at_the_offset() {
+        use rodio::Source;
+        let id = format!("test-seek-window-{}", std::process::id());
+        // 3s mono @ 8 kHz; seeking to 1s must leave exactly the tail.
+        let rate = 8_000u64;
+        let frames = rate * 3;
+        let src: Vec<f32> = (0..frames).map(|i| (i % 1000) as f32 / 32768.0).collect();
+        let mut w = crate::pcm_cache::PartWriter::create(&id, 1, rate as u32, 1).unwrap();
+        w.append(&src).unwrap();
+        w.finish().unwrap();
+        let path = crate::pcm_cache::final_path(&id);
+        let mut played = FilePcm::open(&path, rate as u32, 1, 0, frames).unwrap();
+        played.try_seek(Duration::from_secs(1)).unwrap();
+        played.wait_prefetch();
+        let got: Vec<f32> = played.collect();
+        assert_eq!(got.len(), (frames - rate) as usize);
+        assert!((got[0] - src[rate as usize]).abs() < 1e-6);
+        assert!((got[got.len() - 1] - src[frames as usize - 1]).abs() < 1.0 / 32768.0);
         let _ = std::fs::remove_file(&path);
     }
 
