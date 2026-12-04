@@ -34,7 +34,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 winreg = "0.55"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mpris-server = "0.10"
+# `unstable` exposes the server's connection, which we need to drop the
+# name's AllowReplacement flag (see media_session/linux.rs).
+mpris-server = { version = "0.10", features = ["unstable"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 souvlaki = "0.8"

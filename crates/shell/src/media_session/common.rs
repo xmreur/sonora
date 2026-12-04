@@ -80,7 +80,11 @@ pub async fn send_notification(rep: &PlayerReport) {
             n.image_path(&path);
         }
     }
-    let _ = n.show();
+    // notify-rust's sync API ends in `zbus::block_on`, which spins up its own
+    // Tokio runtime. Doing that on a Tokio worker panics ("cannot start a
+    // runtime from within a runtime") and, in the MPRIS loop, takes the name
+    // owner down with the task. Show it on a blocking thread instead.
+    let _ = tokio::task::spawn_blocking(move || n.show()).await;
 }
 /// One-line desktop notification. Failures (no session bus, no daemon)
 /// are ignored; the caller already decided the user opted in.

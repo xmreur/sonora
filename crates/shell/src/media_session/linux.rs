@@ -4,12 +4,17 @@
 //! metadata/playback status/volume, accepts transport/seek/volume from any
 //! MPRIS controller, and fires a desktop notification on track change only
 //! when the user opts in (`Settings → Notifications`). A missing session
-//! bus degrades to today's behavior — [`run`] logs to stderr and returns.
+//! bus, or one where the name is already taken, only disables this bridge:
+//! [`run`] retries in the background and the app stays fully usable.
 
 use std::time::Duration;
 
 use mpris_server::{
-    zbus::{fdo, Result},
+    zbus::{
+        fdo::{self, DBusProxy, RequestNameFlags},
+        names::WellKnownName,
+        Result,
+    },
     LoopStatus, Metadata, PlaybackStatus, PlayerInterface, Property, RootInterface, Server, Signal,
     Time, TrackId, Volume,
 };
@@ -137,7 +142,11 @@ impl RootInterface for MprisBridge {
     }
 
     async fn desktop_entry(&self) -> fdo::Result<String> {
-        Ok("com.xmreur.sonora".to_string())
+        // Basename of the installed `sonora.desktop`, without the extension:
+        // shell media widgets use this to resolve the app icon and window.
+        // It must match packaging/ (AppImage, tar, Flatpak all install
+        // `sonora.desktop`), not the reverse-DNS bundle id.
+        Ok("sonora".to_string())
     }
 
     async fn supported_uri_schemes(&self) -> fdo::Result<Vec<String>> {
@@ -280,19 +289,68 @@ impl PlayerInterface for MprisBridge {
         Ok(true)
     }
 }
+/// The well-known MPRIS name. Only one connection can own it, and the OS
+/// media widget follows the owner — which is why a second Sonora must not
+/// silently take it over.
+const BUS_NAME: &str = "org.mpris.MediaPlayer2.sonora";
+
+/// Delay between attempts to own [`BUS_NAME`]. A fresh launch can race a
+/// previous process that is still exiting (auto-update relaunch), and a
+/// hidden tray instance keeps the name until it quits.
+const BUS_RETRY: Duration = Duration::from_secs(2);
+
 /// Serve `org.mpris.MediaPlayer2.sonora`, polling the player every 500ms:
 /// changed Metadata/PlaybackStatus/Volume properties, `Seeked` on same-track
 /// position discontinuities > 2000ms, and — only when notifications are
 /// enabled — a notification on track change.
-/// No session bus (headless/CI) → log to stderr and return; app unaffected.
+///
+/// Name ownership is exclusive: if another instance already has it we keep
+/// retrying in the background and take over when that instance exits. No
+/// session bus (headless/CI) → retry quietly; the app is unaffected.
 pub async fn run(player: NativePlayer) {
-    let server = match Server::new("sonora", MprisBridge::new(player.clone())).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("mpris: session bus unavailable ({e}); media keys disabled");
-            return;
+    let mut retrying = false;
+    loop {
+        match Server::new("sonora", MprisBridge::new(player.clone())).await {
+            Ok(server) => {
+                // zbus requests names with AllowReplacement by default, so a
+                // second launch would steal the OS media controls from the
+                // instance that is actually playing. Re-request on our own
+                // connection without it to make ownership exclusive.
+                if let Err(e) = claim_exclusive(&server).await {
+                    eprintln!("mpris: could not lock {BUS_NAME} ({e})");
+                }
+                eprintln!("mpris: serving {BUS_NAME}");
+                retrying = false;
+                if let Err(e) = serve(server, &player).await {
+                    eprintln!("mpris: lost the session bus ({e}); reconnecting");
+                }
+            }
+            Err(e) => {
+                if !retrying {
+                    eprintln!("mpris: {BUS_NAME} unavailable ({e}); retrying in the background");
+                    retrying = true;
+                }
+            }
         }
-    };
+        tokio::time::sleep(BUS_RETRY).await;
+    }
+}
+
+/// Turn off `AllowReplacement` on our own name registration. Requesting a
+/// name we already own only updates its flags.
+async fn claim_exclusive(server: &Server<MprisBridge>) -> Result<()> {
+    let proxy = DBusProxy::new(server.connection()).await?;
+    proxy
+        .request_name(
+            WellKnownName::try_from(BUS_NAME)?,
+            RequestNameFlags::DoNotQueue.into(),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Poll the player until the bus connection fails.
+async fn serve(server: Server<MprisBridge>, player: &NativePlayer) -> Result<()> {
     type Sig = (
         Option<String>,
         Option<String>,
@@ -330,18 +388,18 @@ pub async fn run(player: NativePlayer) {
             changed.push(Property::Volume(vol as f64));
         }
         if !changed.is_empty() {
-            let _ = server.properties_changed(changed).await;
+            server.properties_changed(changed).await?;
         }
         if let (Some(cur), Some(prev)) = (
             rep.track_id.as_deref(),
             last_sig.as_ref().and_then(|s| s.0.as_deref()),
         ) {
             if cur == prev && rep.position_ms.abs_diff(last_pos) > 2000 {
-                let _ = server
+                server
                     .emit(Signal::Seeked {
                         position: millis_to_time(rep.position_ms),
                     })
-                    .await;
+                    .await?;
             }
         }
         if player.notifications_enabled() && should_notify(last_notified.as_deref(), &rep) {
@@ -476,5 +534,13 @@ mod tests {
         assert_eq!(m.volume(), 1.0);
         m.set_volume_level(0.42);
         assert!((m.volume() - 0.42).abs() < f32::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn desktop_entry_matches_installed_file() {
+        // Every package installs `sonora.desktop`; the value must be its
+        // basename without the extension or media widgets can't find the app.
+        let bridge = MprisBridge::new(NativePlayer::new());
+        assert_eq!(bridge.desktop_entry().await.unwrap(), "sonora");
     }
 }
