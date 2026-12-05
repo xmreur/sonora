@@ -667,7 +667,6 @@ pub struct MotionFetch {
 /// album) or an album id directly. `art: None` means no motion art — play
 /// the static artwork. Errors surface as strings; the UI treats them the
 /// same as "no motion" and keeps static art.
-
 pub async fn motion_artwork(
     state: &AppState,
     song_id: Option<String>,
