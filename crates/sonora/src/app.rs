@@ -1051,6 +1051,25 @@ impl SonoraApp {
         app
     }
 
+    /// Apply the configured downloads dir and kick off the one-shot
+    /// cover upgrade in the background. Older builds saved 600px covers;
+    /// this re-fetches them at the fullscreen size without blocking boot
+    /// or playback. Failures leave the old cover for the next launch.
+    pub fn start_cover_upgrade(&self, ctx: &egui::Context) {
+        let dir = if self.settings.downloads_dir.trim().is_empty() {
+            shell::downloads::default_downloads_dir()
+        } else {
+            std::path::PathBuf::from(self.settings.downloads_dir.trim())
+        };
+        self.backend.state.downloads.set_root(dir);
+        let state = self.backend.state.clone();
+        let ctx = ctx.clone();
+        self.backend.spawn(async move {
+            shell::commands::upgrade_download_covers(&state).await;
+            ctx.request_repaint();
+        });
+    }
+
     /// Apply a persisted session at boot (old `restoreSession`): the queue
     /// comes back paused near the last position, never auto-playing, and
     /// the smooth clock is seeded so the first readout is sane before any
@@ -2354,12 +2373,23 @@ impl SonoraApp {
                     let (cover_rect, _) =
                         ui.allocate_exact_size(vec2(cover, cover), Sense::hover());
                     let bar_art = self.current_art();
+                    let bar_fallback = self.current_art_local();
                     let art_px = 128;
                     if let Some(url) = &bar_art {
                         self.covers.pin(url, art_px);
                     }
-                    let bar_cover = bar_art
-                        .and_then(|url| self.covers.get(ui.ctx(), &self.backend, &url, art_px));
+                    if let Some(url) = &bar_fallback {
+                        self.covers.pin(url, art_px);
+                    }
+                    let bar_cover = bar_art.as_deref().and_then(|url| {
+                        self.covers.get_fallback(
+                            ui.ctx(),
+                            &self.backend,
+                            url,
+                            bar_fallback.as_deref(),
+                            art_px,
+                        )
+                    });
                     if let Some(tex) = &bar_cover {
                         crate::widgets::paint_cover(ui.painter(), cover_rect, tex, 8.0);
                     } else {
@@ -3223,16 +3253,15 @@ impl eframe::App for SonoraApp {
         self.covers.pump(ctx);
         // Animated covers: adopt track changes (manifest fetch driver),
         // sweep slots no surface demanded last frame, land decoded frames
-        // into textures, and follow playback state.
+        // into textures, and follow playback state. Downloaded tracks are
+        // included: the manifest is catalog data, not the saved file, and
+        // a transient failure is retried instead of being cached.
         let track = self.now_playing_id();
-        let saved = track
-            .as_deref()
-            .is_some_and(|id| self.backend.state.downloads.contains(id));
         self.motion.note_track(
             ctx,
             &self.backend,
             track.as_deref(),
-            self.settings.motion_covers && !saved,
+            self.settings.motion_covers,
         );
         let tick_at = std::time::Instant::now();
         self.motion.tick(ctx, self.player.clock.is_playing());

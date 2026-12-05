@@ -104,6 +104,16 @@ fn shuffle_tail<T>(slice: &mut [T], from: usize) {
     }
 }
 
+/// Display art for the current track. A catalog template is sizeable and
+/// wins; a local path (offline queue, files library) is kept as-is, and
+/// the saved cover covers a downloaded track whose template is gone.
+fn prefer_display_art(raw: Option<String>, saved: Option<String>) -> Option<String> {
+    match raw {
+        Some(url) if !crate::artwork::is_local_art(&url) => Some(url),
+        other => saved.or(other),
+    }
+}
+
 /// Infinite-queue origin: when playback starts from a playlist/album (a
 /// multi-track queue), remember the full list's artists + genres so radio
 /// fills stay true to the whole collection, not just the last few tracks.
@@ -1172,21 +1182,29 @@ impl SonoraApp {
     /// through `art_by_track` (filled when playing from a list), but a
     /// restored session carries artwork only on the queue mirror entry —
     /// fall back to it so covers + the theming palette still appear.
+    ///
+    /// A catalog template wins over a saved cover: only it can be
+    /// requested at the surface's size (the immersive cover asks for
+    /// 800px). A downloaded track's file is the offline fallback.
     pub fn current_art(&self) -> Option<String> {
-        let tid = self
-            .player
-            .report
+        let tid = self.now_playing_id();
+        let raw = tid
             .as_ref()
-            .and_then(|r| r.track_id.clone())
-            .or_else(|| self.current_entry().map(|e| e.item.id.clone()));
-        if let Some(id) = &tid {
-            if let Some(path) = self.backend.state.downloads.cover_file(id) {
-                return Some(path.display().to_string());
-            }
-        }
-        tid.as_ref()
             .and_then(|id| self.player.art_by_track.get(id).cloned())
-            .or_else(|| self.current_entry().and_then(|e| e.art.clone()))
+            .or_else(|| self.current_entry().and_then(|e| e.art.clone()));
+        prefer_display_art(raw, self.current_art_local())
+    }
+
+    /// Saved cover for the current track, when it is downloaded. Callers
+    /// paint it until the sized catalog template lands, or in its place
+    /// when that fetch fails offline.
+    pub fn current_art_local(&self) -> Option<String> {
+        let id = self.now_playing_id()?;
+        self.backend
+            .state
+            .downloads
+            .cover_file(&id)
+            .map(|p| p.display().to_string())
     }
 
     /// Locate the queue entry for a report: exact id first (neighbors
@@ -2211,6 +2229,34 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn downloaded_cover_is_the_fallback_not_the_display_art() {
+        // A catalog template is sizeable; the saved file only stands in.
+        assert_eq!(
+            prefer_display_art(
+                Some("https://x/{w}x{h}.jpg".into()),
+                Some("/music/Sonora/tracks/1/cover.jpg".into())
+            )
+            .unwrap(),
+            "https://x/{w}x{h}.jpg"
+        );
+        // Offline queue art is a local path: the saved cover wins.
+        assert_eq!(
+            prefer_display_art(
+                Some("/music/Sonora/tracks/1/offline.jpg".into()),
+                Some("/music/Sonora/tracks/1/cover.jpg".into())
+            )
+            .unwrap(),
+            "/music/Sonora/tracks/1/cover.jpg"
+        );
+        // Files-library art with no download entry is kept as-is.
+        assert_eq!(
+            prefer_display_art(Some("/music/local.jpg".into()), None).unwrap(),
+            "/music/local.jpg"
+        );
+        assert!(prefer_display_art(None, None).is_none());
+    }
+
+    #[test]
     fn volume_slider_is_logarithmic() {
         assert_eq!(SonoraApp::volume_gain(0.0), 0.0);
         assert!((SonoraApp::volume_gain(100.0) - 1.0).abs() < 1e-4);
@@ -2375,6 +2421,15 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(path);
         }
         if let Some(path) = store::search_history_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        // Settings and recents persist too; without this a test that picks
+        // a storefront or flips a view leaks it into the next boot (the
+        // harness queries would then look for the wrong labels).
+        if let Some(path) = store::settings_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = store::recent_path() {
             let _ = std::fs::remove_file(path);
         }
         let mut app = SonoraApp::new(Backend::new_headless());

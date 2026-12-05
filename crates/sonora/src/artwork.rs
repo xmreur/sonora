@@ -417,6 +417,25 @@ impl Covers {
         self.fetch_tex(ctx, backend, template, url, size)
     }
 
+    /// Like [`Self::get`], but paints a local `fallback` (a downloaded
+    /// track's saved cover) until the sized template lands — and keeps it
+    /// when that fetch fails, so an offline session never drops to the
+    /// letter tile.
+    pub fn get_fallback(
+        &mut self,
+        ctx: &egui::Context,
+        backend: &crate::backend::Backend,
+        template: &str,
+        fallback: Option<&str>,
+        size: u32,
+    ) -> Option<TextureHandle> {
+        if let Some(tex) = self.get(ctx, backend, template, size) {
+            return Some(tex);
+        }
+        let fallback = fallback.filter(|f| *f != template)?;
+        self.get(ctx, backend, fallback, size)
+    }
+
     /// Non-square fetch. Header banners use this so a wide editorial still
     /// is not center-cropped to a square before it is drawn.
     pub fn get_box(

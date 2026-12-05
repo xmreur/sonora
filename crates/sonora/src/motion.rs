@@ -19,7 +19,10 @@
 //!
 //! Manifest URLs are session-cached and persisted for 30 days
 //! (`sonora-motion-urls-v1` in the old localStorage), so repeat albums
-//! skip the catalog fetch; segments still stream, exactly as before.
+//! skip the catalog fetch; segments still stream, exactly as before. A
+//! transient fetch failure is not a "no motion art" answer: it stays out
+//! of that cache and retries on a short cooldown, so starting offline no
+//! longer hides the animation for a month.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -38,6 +41,10 @@ use crate::backend::Backend;
 
 /// Manifest cache TTL (old `MOTION_TTL_MS`): 30 days.
 const TTL_MS: u64 = 30 * 24 * 3600 * 1000;
+/// A transient manifest failure (offline, token refresh, 5xx) is retried
+/// after this cooldown. It must never be cached as "no motion art" for the
+/// full TTL — an offline start used to hide the animated cover for a month.
+const RETRY_MS: u64 = 60_000;
 /// Decode target height (width follows the source aspect) and frame rate.
 /// Apple's square motion renditions are 768×768 at 24 fps — every cached
 /// manifest and the HLS itself say so — and decoding below that was the
@@ -121,8 +128,11 @@ pub struct MotionUi {
     /// `motionCache.set(key, null)`).
     art: HashMap<String, CacheEntry>,
     inflight: HashSet<String>,
-    tx: Sender<(String, Option<MotionArtwork>)>,
-    rx: Receiver<(String, Option<MotionArtwork>)>,
+    /// Transient fetch failures, keyed by cache key: retry after
+    /// [`RETRY_MS`] instead of persisting a negative result.
+    retry_at: HashMap<String, u64>,
+    tx: Sender<(String, Result<Option<MotionArtwork>, String>)>,
+    rx: Receiver<(String, Result<Option<MotionArtwork>, String>)>,
     /// Last song the fetch driver saw (old `motionTrackId`).
     track: Option<String>,
     /// A UI frame ran since the last tick. Logic-only ticks (minimized or
@@ -149,6 +159,7 @@ impl MotionUi {
             decoders: HashMap::new(),
             art: load_disk(),
             inflight: HashSet::new(),
+            retry_at: HashMap::new(),
             tx,
             rx,
             track: None,
@@ -187,7 +198,13 @@ impl MotionUi {
         song: Option<String>,
         album: Option<String>,
     ) {
-        if !self.ok || self.art.contains_key(key) || !self.inflight.insert(key.to_owned()) {
+        if !self.ok || self.art.contains_key(key) {
+            return;
+        }
+        if self.retry_at.get(key).is_some_and(|at| now_ms() < *at) {
+            return;
+        }
+        if !self.inflight.insert(key.to_owned()) {
             return;
         }
         let tx = self.tx.clone();
@@ -195,10 +212,7 @@ impl MotionUi {
         let ctx = ctx.clone();
         let key = key.to_owned();
         backend.spawn(async move {
-            let m = shell::commands::motion_artwork(&state, song, album)
-                .await
-                .ok()
-                .flatten();
+            let m = shell::commands::motion_artwork(&state, song, album).await;
             let _ = tx.send((key, m));
             ctx.request_repaint();
         });
@@ -216,15 +230,19 @@ impl MotionUi {
         fetch: bool,
     ) {
         let key = id.map(|t| format!("s:{t}"));
-        if self.track == key {
+        let changed = self.track != key;
+        self.track = key;
+        if !fetch {
             return;
         }
-        self.track = key;
-        if fetch {
-            if let Some(t) = id {
-                let key = format!("s:{t}");
-                self.ensure_art(ctx, backend, &key, Some(t.to_owned()), None);
-            }
+        let Some(t) = id else {
+            return;
+        };
+        let key = format!("s:{t}");
+        // A manifest that failed transiently (offline start) is retried
+        // while the same track still plays; `ensure_art` throttles it.
+        if changed || self.retry_at.contains_key(&key) {
+            self.ensure_art(ctx, backend, &key, Some(t.to_owned()), None);
         }
     }
 
@@ -328,13 +346,24 @@ impl MotionUi {
             self.ui_since_tick = false;
         }
 
-        // Land finished manifest fetches (and persist the cache).
+        // Land finished manifest fetches (and persist the cache). A
+        // transient failure is not a negative result: keep it out of the
+        // 30-day cache and retry after a cooldown.
         let mut landed = false;
         while let Ok((key, m)) = self.rx.try_recv() {
             self.inflight.remove(&key);
             let now = now_ms();
-            self.art.insert(key, CacheEntry { m, at: now });
-            landed = true;
+            match m {
+                Ok(m) => {
+                    self.art.insert(key.clone(), CacheEntry { m, at: now });
+                    self.retry_at.remove(&key);
+                    landed = true;
+                }
+                Err(e) => {
+                    eprintln!("motion: manifest fetch failed for {key}: {e}");
+                    self.retry_at.insert(key, now.saturating_add(RETRY_MS));
+                }
+            }
         }
         if landed {
             save_disk(&self.art);
@@ -661,7 +690,12 @@ fn load_disk() -> HashMap<String, CacheEntry> {
         return HashMap::new();
     };
     let now = now_ms();
-    map.into_iter().filter(|(_, e)| fresh(e.at, now)).collect()
+    // A persisted `None` is not trusted across launches: it may be an
+    // offline failure cached by an older build, and re-checking costs one
+    // catalog request. Within a session it still suppresses repeats.
+    map.into_iter()
+        .filter(|(_, e)| fresh(e.at, now) && e.m.is_some())
+        .collect()
 }
 
 /// A disk entry survives until the old 30-day TTL passes.

@@ -4465,8 +4465,8 @@ impl SonoraApp {
             card.cover = tracks
                 .iter()
                 .find_map(|track| {
-                    let path = shell::downloads::cover_path(&root, &track.id);
-                    path.is_file().then(|| path.display().to_string())
+                    shell::downloads::existing_cover(&root, &track.id)
+                        .map(|path| path.display().to_string())
                 })
                 .and_then(|path| self.covers.get(ui.ctx(), &self.backend, &path, 300));
             cards.push(card);
@@ -4497,8 +4497,8 @@ impl SonoraApp {
         let named = tracks.iter().any(|t| t.album == album);
         let root = self.backend.state.downloads.root();
         let cover = tracks.iter().find_map(|track| {
-            let path = shell::downloads::cover_path(&root, &track.id);
-            path.is_file().then(|| path.display().to_string())
+            shell::downloads::existing_cover(&root, &track.id)
+                .map(|path| path.display().to_string())
         });
         let cover = cover.and_then(|path| self.covers.get(ui.ctx(), &self.backend, &path, 300));
         let head = shelf_album_head(ui, cover.as_ref(), album, named, &artist, tracks.len());
@@ -5518,7 +5518,7 @@ fn download_mirrors(
     tracks
         .iter()
         .map(|track| {
-            let cover = shell::downloads::cover_path(root, &track.id);
+            let cover = shell::downloads::existing_cover(root, &track.id);
             MirrorEntry {
                 item: QueueItem {
                     id: track.id.clone(),
@@ -5527,7 +5527,7 @@ fn download_mirrors(
                     artist: (!track.artist.is_empty()).then(|| track.artist.clone()),
                 },
                 radio: false,
-                art: cover.is_file().then(|| cover.display().to_string()),
+                art: cover.map(|cover| cover.display().to_string()),
                 duration_ms: (track.duration_ms > 0).then_some(track.duration_ms),
                 album: (!track.album.is_empty()).then(|| track.album.clone()),
                 genres: Vec::new(),
