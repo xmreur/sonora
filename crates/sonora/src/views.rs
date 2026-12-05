@@ -17,7 +17,9 @@ use apple_music_core::storefronts;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, Ui};
 use shell::jam::{JamRole, PathKind};
 
-use crate::app::{Action, Dialog, FsLayout, ImBg, ImCover, ImLayout, Shelf, SonoraApp, View};
+use crate::app::{
+    Action, Dialog, FilesOpen, FsLayout, ImBg, ImCover, ImLayout, Shelf, SonoraApp, View,
+};
 use crate::fonts;
 use crate::icons;
 use crate::lyrics::{LineClass, LyricEngine, LyricState, Side};
@@ -4602,7 +4604,7 @@ impl SonoraApp {
             });
         });
         if self.library.files_shelf != shelf_before {
-            self.library.files_album.clear();
+            self.library.files_open = FilesOpen::None;
         }
         ui.add_space(6.0);
         ui.add(
@@ -4630,101 +4632,86 @@ impl SonoraApp {
             widgets::hint(ui, "No audio files in that folder yet.");
             return;
         }
-        let mut groups: Vec<(String, Vec<shell::files_lib::LocalTrack>)> = Vec::new();
-        for track in tracks {
-            let album = if track.album.is_empty() {
-                "Unknown album".to_string()
-            } else {
-                track.album.clone()
-            };
-            if let Some(group) = groups.iter_mut().find(|g| g.0 == album) {
-                group.1.push(track);
-            } else {
-                groups.push((album, vec![track]));
-            }
+        if self.library.files_shelf == Shelf::Songs && self.library.files_open == FilesOpen::None {
+            self.paint_file_tracks(ui, &tracks);
+            return;
         }
-        let open = self.library.files_album.clone();
-        if !open.is_empty() {
-            if let Some((_, tracks)) = groups.iter().find(|(name, _)| name == &open) {
-                self.file_album_page(ui, &open, tracks);
+        let groups = file_groups(&tracks);
+        if self.library.files_open != FilesOpen::None {
+            if let Some(group) = groups
+                .iter()
+                .find(|group| group.open == self.library.files_open)
+            {
+                self.file_album_page(ui, group);
                 return;
             }
-            self.library.files_album.clear();
+            self.library.files_open = FilesOpen::None;
         }
         match self.library.files_shelf {
             Shelf::Albums => {
-                if let Some(name) = self.file_grid(ui, &groups) {
-                    self.library.files_album = name;
+                if let Some(open) = self.file_grid(ui, &groups) {
+                    self.library.files_open = open;
                 }
             }
-            Shelf::Songs => {
-                let tracks: Vec<_> = groups.into_iter().flat_map(|(_, tracks)| tracks).collect();
-                self.paint_file_tracks(ui, &tracks);
-            }
+            Shelf::Songs => self.paint_file_tracks(ui, &tracks),
         }
     }
 
-    fn file_grid(
-        &mut self,
-        ui: &mut Ui,
-        groups: &[(String, Vec<shell::files_lib::LocalTrack>)],
-    ) -> Option<String> {
+    fn file_grid(&mut self, ui: &mut Ui, groups: &[FileGroup]) -> Option<FilesOpen> {
         let mut cards = Vec::with_capacity(groups.len());
-        for (album, tracks) in groups {
-            let artist = tracks
+        for group in groups {
+            let face = file_face(group);
+            let mut card = widgets::Card::new(&face.card_title, &face.card_sub);
+            card.cover = group
+                .tracks
                 .iter()
-                .find_map(|t| (!t.artist.trim().is_empty()).then_some(t.artist.as_str()))
-                .unwrap_or("");
-            let sub = if artist.is_empty() {
-                song_count(tracks.len())
-            } else {
-                format!("{artist} · {}", song_count(tracks.len()))
-            };
-            let mut card = widgets::Card::new(album, &sub);
-            card.cover = tracks.iter().find(|track| track.has_art).and_then(|track| {
+                .find(|track| track.has_art)
+                .and_then(|track| {
+                    let path = self.file_cover(ui.ctx(), track)?;
+                    self.covers.get(ui.ctx(), &self.backend, &path, 300)
+                });
+            cards.push(card);
+        }
+        card_grid(ui, &cards).map(|i| groups[i].open.clone())
+    }
+
+    fn file_album_page(&mut self, ui: &mut Ui, group: &FileGroup) {
+        if back_button(ui) {
+            self.library.files_open = FilesOpen::None;
+            return;
+        }
+        let face = file_face(group);
+        let cover = group
+            .tracks
+            .iter()
+            .find(|track| track.has_art)
+            .and_then(|track| {
                 let path = self.file_cover(ui.ctx(), track)?;
                 self.covers.get(ui.ctx(), &self.backend, &path, 300)
             });
-            cards.push(card);
-        }
-        card_grid(ui, &cards).map(|i| groups[i].0.clone())
-    }
-
-    fn file_album_page(
-        &mut self,
-        ui: &mut Ui,
-        album: &str,
-        tracks: &[shell::files_lib::LocalTrack],
-    ) {
-        if back_button(ui) {
-            self.library.files_album.clear();
-            return;
-        }
-        let artist = tracks
-            .iter()
-            .find_map(|t| (!t.artist.trim().is_empty()).then(|| t.artist.clone()))
-            .unwrap_or_default();
-        let named = album != "Unknown album";
-        let cover = tracks.iter().find(|track| track.has_art).and_then(|track| {
-            let path = self.file_cover(ui.ctx(), track)?;
-            self.covers.get(ui.ctx(), &self.backend, &path, 300)
-        });
-        let head = shelf_album_head(ui, cover.as_ref(), album, named, &artist, tracks.len());
+        let head = shelf_album_head(
+            ui,
+            cover.as_ref(),
+            &face.heading,
+            face.catalog,
+            &face.heading_artist,
+            group.tracks.len(),
+        );
         if head.open_album {
             let ctx = ui.ctx().clone();
-            self.open_album_by_name(&ctx, &artist, album);
+            self.open_album_by_name(&ctx, &face.heading_artist, &face.heading);
         }
         if head.open_artist {
             let ctx = ui.ctx().clone();
-            self.open_artist_by_name(&ctx, &artist);
+            self.open_artist_by_name(&ctx, &face.heading_artist);
         }
         if head.play {
-            let mirrors = file_mirrors(tracks);
+            let mirrors = file_mirrors(&group.tracks);
             let ctx = ui.ctx().clone();
             self.play_queue(&ctx, mirrors, 0);
         }
         ui.add_space(8.0);
-        self.paint_file_tracks(ui, tracks);
+        self.paint_file_tracks(ui, &group.tracks);
     }
 
     fn paint_file_tracks(&mut self, ui: &mut Ui, tracks: &[shell::files_lib::LocalTrack]) {
@@ -5413,6 +5400,116 @@ fn song_count(n: usize) -> String {
     }
 }
 
+struct FileGroup {
+    open: FilesOpen,
+    tracks: Vec<shell::files_lib::LocalTrack>,
+}
+
+/// Albums first (first-seen), then one singles group per artist (first-seen),
+/// then one loose group per track. Does not reorder tracks inside a group.
+fn file_groups(tracks: &[shell::files_lib::LocalTrack]) -> Vec<FileGroup> {
+    let mut albums: Vec<FileGroup> = Vec::new();
+    let mut singles: Vec<FileGroup> = Vec::new();
+    let mut loose: Vec<FileGroup> = Vec::new();
+    for track in tracks {
+        let album = track.album.trim();
+        let artist = track.artist.trim();
+        if !album.is_empty() {
+            if let Some(group) = albums
+                .iter_mut()
+                .find(|group| matches!(&group.open, FilesOpen::Album(name) if name == album))
+            {
+                group.tracks.push(track.clone());
+            } else {
+                albums.push(FileGroup {
+                    open: FilesOpen::Album(album.to_string()),
+                    tracks: vec![track.clone()],
+                });
+            }
+        } else if !artist.is_empty() {
+            if let Some(group) = singles
+                .iter_mut()
+                .find(|group| matches!(&group.open, FilesOpen::Singles(name) if name == artist))
+            {
+                group.tracks.push(track.clone());
+            } else {
+                singles.push(FileGroup {
+                    open: FilesOpen::Singles(artist.to_string()),
+                    tracks: vec![track.clone()],
+                });
+            }
+        } else {
+            loose.push(FileGroup {
+                open: FilesOpen::Loose(track.id.clone()),
+                tracks: vec![track.clone()],
+            });
+        }
+    }
+    albums.append(&mut singles);
+    albums.append(&mut loose);
+    albums
+}
+
+struct FileFace {
+    card_title: String,
+    card_sub: String,
+    heading: String,
+    /// Empty hides the artist link.
+    heading_artist: String,
+    /// Heading calls `open_album_by_name`.
+    catalog: bool,
+}
+
+fn file_face(group: &FileGroup) -> FileFace {
+    match &group.open {
+        FilesOpen::Album(album) => {
+            let heading_artist = group
+                .tracks
+                .iter()
+                .find_map(|track| {
+                    let artist = track.artist.trim();
+                    (!artist.is_empty()).then(|| artist.to_string())
+                })
+                .unwrap_or_default();
+            let card_sub = if heading_artist.is_empty() {
+                song_count(group.tracks.len())
+            } else {
+                format!("{heading_artist} · {}", song_count(group.tracks.len()))
+            };
+            FileFace {
+                card_title: album.clone(),
+                card_sub,
+                heading: album.clone(),
+                heading_artist,
+                catalog: true,
+            }
+        }
+        FilesOpen::Singles(artist) => FileFace {
+            card_title: artist.clone(),
+            card_sub: song_count(group.tracks.len()),
+            heading: "Singles".to_string(),
+            heading_artist: artist.clone(),
+            catalog: false,
+        },
+        FilesOpen::Loose(_) => {
+            let title = group
+                .tracks
+                .first()
+                .map(|track| track.title.trim())
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Track");
+            FileFace {
+                card_title: title.to_string(),
+                card_sub: song_count(1),
+                heading: title.to_string(),
+                heading_artist: String::new(),
+                catalog: false,
+            }
+        }
+        FilesOpen::None => unreachable!("a file group is never closed"),
+    }
+}
+
 fn shelf_picker(ui: &mut Ui, shelf: &mut Shelf) {
     let current = *shelf;
     ui.horizontal(|ui| {
@@ -5899,5 +5996,94 @@ mod tests {
             left > right,
             "the karaoke sweep must be brighter on the left of the word"
         );
+    }
+
+    fn local_track(
+        id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+    ) -> shell::files_lib::LocalTrack {
+        shell::files_lib::LocalTrack {
+            id: id.to_string(),
+            path: std::path::PathBuf::new(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            track_number: None,
+            duration_ms: 0,
+            has_art: false,
+        }
+    }
+
+    #[test]
+    fn albumless_files_do_not_share_one_unknown_album() {
+        let tracks = vec![
+            local_track("a", "Song A", "Ada", ""),
+            local_track("b", "Song B", "Ada", ""),
+            local_track("c", "Song C", "Bea", ""),
+            local_track("d", "Loose", "", ""),
+            local_track("e", "Other", "", ""),
+            local_track("w", "Spaced", " ", " "),
+            local_track("f", "Keep", "Ada", "Real"),
+            local_track("g", "Keep 2", "Bea", "Real"),
+        ];
+        let groups = file_groups(&tracks);
+        let faces: Vec<_> = groups.iter().map(file_face).collect();
+
+        assert_eq!(groups[0].open, FilesOpen::Album("Real".into()));
+        assert_eq!(faces[0].card_title, "Real");
+        assert_eq!(faces[0].heading, "Real");
+        assert!(faces[0].catalog);
+        assert_eq!(faces[0].heading_artist, "Ada");
+        assert_eq!(faces[0].card_sub, "Ada \u{00b7} 2 songs");
+        assert_eq!(
+            groups[0]
+                .tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["f", "g"]
+        );
+
+        assert_eq!(groups[1].open, FilesOpen::Singles("Ada".into()));
+        assert_eq!(faces[1].card_title, "Ada");
+        assert_eq!(faces[1].heading, "Singles");
+        assert!(!faces[1].catalog);
+        assert_eq!(faces[1].heading_artist, "Ada");
+        assert_eq!(faces[1].card_sub, "2 songs");
+        assert_eq!(
+            groups[1]
+                .tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        assert_eq!(groups[2].open, FilesOpen::Singles("Bea".into()));
+        assert_eq!(faces[2].card_title, "Bea");
+        assert_eq!(faces[2].heading, "Singles");
+        assert_eq!(faces[2].card_sub, "1 song");
+        assert_eq!(groups[2].tracks[0].id, "c");
+
+        assert_eq!(groups[3].open, FilesOpen::Loose("d".into()));
+        assert_eq!(faces[3].card_title, "Loose");
+        assert_eq!(faces[3].heading, "Loose");
+        assert!(!faces[3].catalog);
+        assert_eq!(faces[3].heading_artist, "");
+        assert_eq!(faces[3].card_sub, "1 song");
+
+        assert_eq!(groups[4].open, FilesOpen::Loose("e".into()));
+        assert_eq!(faces[4].card_title, "Other");
+        assert_eq!(faces[4].heading, "Other");
+
+        assert_eq!(groups[5].open, FilesOpen::Loose("w".into()));
+        assert_eq!(faces[5].card_title, "Spaced");
+        assert_eq!(faces[5].heading, "Spaced");
+
+        assert!(faces
+            .iter()
+            .all(|face| face.card_title != "Unknown album" && face.heading != "Unknown album"));
     }
 }
