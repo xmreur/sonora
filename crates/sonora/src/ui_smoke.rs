@@ -20,6 +20,10 @@ fn boots_the_real_app_and_renders() {
     let app = test.app; // partial move; `test._guard` lives to the end
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 720.0))
+        // Catalog titles are live data: holiday emoji and CJK names are
+        // normal content, and production draws tofu for a missing glyph
+        // instead of crashing. Keep the smoke test on the same policy.
+        .allow_missing_glyphs()
         .build_eframe(move |cc| {
             // Same context setup as `main` — fonts and theme install in
             // the CreationContext, before the first pass.
@@ -311,6 +315,7 @@ fn home_shows_chart_shelves() {
     });
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 800.0))
+        .allow_missing_glyphs()
         .build_eframe(move |cc| {
             crate::theme::apply(&cc.egui_ctx);
             app
@@ -335,6 +340,7 @@ fn storefront_picker_filters_and_selects() {
     app.catalog.charts.value = Some(SearchResults::default());
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 800.0))
+        .allow_missing_glyphs()
         .build_eframe(move |cc| {
             crate::theme::apply(&cc.egui_ctx);
             app

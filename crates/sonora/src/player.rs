@@ -2423,6 +2423,15 @@ pub(crate) mod tests {
         if let Some(path) = store::search_history_path() {
             let _ = std::fs::remove_file(path);
         }
+        // Settings and recents persist too; without this a test that picks
+        // a storefront or flips a view leaks it into the next boot (the
+        // harness queries would then look for the wrong labels).
+        if let Some(path) = store::settings_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = store::recent_path() {
+            let _ = std::fs::remove_file(path);
+        }
         let mut app = SonoraApp::new(Backend::new_headless());
         app.settings.infinite = false;
         app.settings.loop_one = false;
