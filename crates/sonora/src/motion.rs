@@ -18,11 +18,12 @@
 //! down and the static cover shows through (`motionFailed` in the old app).
 //!
 //! Manifest URLs are session-cached and persisted for 30 days
-//! (`sonora-motion-urls-v1` in the old localStorage), so repeat albums
-//! skip the catalog fetch; segments still stream, exactly as before. A
-//! transient fetch failure is not a "no motion art" answer: it stays out
-//! of that cache and retries on a short cooldown, so starting offline no
-//! longer hides the animation for a month.
+//! (`sonora-motion-urls-v1` in the old localStorage). One album stores a
+//! single manifest; song keys alias that entry, so a twelve-track album
+//! does not keep twelve copies. Segments still stream. A transient fetch
+//! failure is not a "no motion art" answer: it stays out of that cache
+//! and retries on a short cooldown, so starting offline no longer hides
+//! the animation for a month.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -75,8 +76,21 @@ pub enum Slot {
 /// for the 30-day disk TTL.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CacheEntry {
+    #[serde(default)]
     m: Option<MotionArtwork>,
     at: u64,
+    /// Another key that holds `m`. Song keys point at the album key so
+    /// the manifest JSON is stored once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
+}
+
+/// `a:<album>` when the album is known, else `s:<song>`.
+pub fn cache_key(song_id: &str, album_id: Option<&str>) -> String {
+    match album_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(album) => format!("a:{album}"),
+        None => format!("s:{song_id}"),
+    }
 }
 
 /// A surface that wants a frame. Several slots showing the same URL share
@@ -131,8 +145,8 @@ pub struct MotionUi {
     /// Transient fetch failures, keyed by cache key: retry after
     /// [`RETRY_MS`] instead of persisting a negative result.
     retry_at: HashMap<String, u64>,
-    tx: Sender<(String, Result<Option<MotionArtwork>, String>)>,
-    rx: Receiver<(String, Result<Option<MotionArtwork>, String>)>,
+    tx: Sender<(String, Result<shell::commands::MotionFetch, String>)>,
+    rx: Receiver<(String, Result<shell::commands::MotionFetch, String>)>,
     /// Last song the fetch driver saw (old `motionTrackId`).
     track: Option<String>,
     /// A UI frame ran since the last tick. Logic-only ticks (minimized or
@@ -181,10 +195,11 @@ impl MotionUi {
         if !self.ok {
             return None;
         }
-        self.art
-            .get(key)
-            .and_then(|e| e.m.as_ref())
-            .and_then(|m| pick_url(m, slot))
+        manifest(&self.art, key).and_then(|m| pick_url(m, slot))
+    }
+
+    pub(crate) fn cached(&self, key: &str) -> bool {
+        self.art.contains_key(key)
     }
 
     /// Kick the catalog fetch for `key` unless it is cached or already in
@@ -226,23 +241,71 @@ impl MotionUi {
         &mut self,
         ctx: &egui::Context,
         backend: &Backend,
-        id: Option<&str>,
+        song_id: Option<&str>,
+        key: Option<&str>,
+        album: Option<&str>,
         fetch: bool,
     ) {
-        let key = id.map(|t| format!("s:{t}"));
+        let key = key.map(str::to_owned);
         let changed = self.track != key;
-        self.track = key;
+        self.track = key.clone();
         if !fetch {
             return;
         }
-        let Some(t) = id else {
+        let Some(key) = key else {
             return;
         };
-        let key = format!("s:{t}");
+        let album = album
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        // Album fetches skip the per-song catalog hop. A song id is only
+        // needed when we do not yet know which album it belongs to.
+        let song = album.is_none().then(|| song_id.unwrap_or("").to_owned());
+        let song = song.filter(|s| !s.is_empty());
         // A manifest that failed transiently (offline start) is retried
         // while the same track still plays; `ensure_art` throttles it.
         if changed || self.retry_at.contains_key(&key) {
-            self.ensure_art(ctx, backend, &key, Some(t.to_owned()), None);
+            self.ensure_art(ctx, backend, &key, song, album);
+        }
+    }
+
+    /// Keep one manifest per album. A song key becomes a link to `a:<id>`.
+    fn store_hit(&mut self, key: &str, hit: shell::commands::MotionFetch, now: u64) {
+        let Some(album) = hit
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            self.art.insert(
+                key.to_owned(),
+                CacheEntry {
+                    m: hit.art,
+                    at: now,
+                    link: None,
+                },
+            );
+            return;
+        };
+        let akey = format!("a:{album}");
+        self.art.insert(
+            akey.clone(),
+            CacheEntry {
+                m: hit.art,
+                at: now,
+                link: None,
+            },
+        );
+        if key != akey {
+            self.art.insert(
+                key.to_owned(),
+                CacheEntry {
+                    m: None,
+                    at: now,
+                    link: Some(akey),
+                },
+            );
         }
     }
 
@@ -354,8 +417,8 @@ impl MotionUi {
             self.inflight.remove(&key);
             let now = now_ms();
             match m {
-                Ok(m) => {
-                    self.art.insert(key.clone(), CacheEntry { m, at: now });
+                Ok(hit) => {
+                    self.store_hit(&key, hit, now);
                     self.retry_at.remove(&key);
                     landed = true;
                 }
@@ -679,6 +742,70 @@ fn disk_path() -> Option<PathBuf> {
     shell::paths::app_config_dir().map(|d| d.join("motion-urls.json"))
 }
 
+fn manifest<'a>(art: &'a HashMap<String, CacheEntry>, key: &str) -> Option<&'a MotionArtwork> {
+    let entry = art.get(key)?;
+    if let Some(link) = entry.link.as_deref() {
+        return art.get(link).and_then(|target| target.m.as_ref());
+    }
+    entry.m.as_ref()
+}
+
+fn motion_sig(m: &MotionArtwork) -> (String, String, String) {
+    (
+        m.square_hls.clone().unwrap_or_default(),
+        m.tall_hls.clone().unwrap_or_default(),
+        m.square_small_hls.clone().unwrap_or_default(),
+    )
+}
+
+/// Identical manifests collapse onto one body. An `a:` key wins so every
+/// song of that album aliases the album entry.
+fn compact(mut map: HashMap<String, CacheEntry>) -> HashMap<String, CacheEntry> {
+    let mut groups: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+    for key in map.keys().cloned().collect::<Vec<_>>() {
+        let Some(m) = manifest(&map, &key) else {
+            continue;
+        };
+        groups.entry(motion_sig(m)).or_default().push(key);
+    }
+    for mut keys in groups.into_values() {
+        if keys.len() < 2 {
+            continue;
+        }
+        keys.sort();
+        let canon = keys
+            .iter()
+            .find(|k| k.starts_with("a:"))
+            .cloned()
+            .unwrap_or_else(|| keys[0].clone());
+        let at = map.get(&canon).map(|e| e.at).unwrap_or(0);
+        let body = manifest(&map, &canon).cloned();
+        map.insert(
+            canon.clone(),
+            CacheEntry {
+                m: body,
+                at,
+                link: None,
+            },
+        );
+        for key in keys {
+            if key == canon {
+                continue;
+            }
+            let at = map.get(&key).map(|e| e.at).unwrap_or(0);
+            map.insert(
+                key,
+                CacheEntry {
+                    m: None,
+                    at,
+                    link: Some(canon.clone()),
+                },
+            );
+        }
+    }
+    map
+}
+
 fn load_disk() -> HashMap<String, CacheEntry> {
     let Some(p) = disk_path() else {
         return HashMap::new();
@@ -689,12 +816,25 @@ fn load_disk() -> HashMap<String, CacheEntry> {
     let Ok(map) = serde_json::from_str::<HashMap<String, CacheEntry>>(&raw) else {
         return HashMap::new();
     };
+    let map = compact(map);
     let now = now_ms();
     // A persisted `None` is not trusted across launches: it may be an
     // offline failure cached by an older build, and re-checking costs one
     // catalog request. Within a session it still suppresses repeats.
+    // Links stay only while their album (or canonical) body is still fresh.
+    let bodies: HashSet<String> = map
+        .iter()
+        .filter(|(_, e)| e.link.is_none() && e.m.is_some() && fresh(e.at, now))
+        .map(|(k, _)| k.clone())
+        .collect();
     map.into_iter()
-        .filter(|(_, e)| fresh(e.at, now) && e.m.is_some())
+        .filter(|(k, e)| {
+            if e.link.is_none() {
+                bodies.contains(k)
+            } else {
+                fresh(e.at, now) && e.link.as_ref().is_some_and(|link| bodies.contains(link))
+            }
+        })
         .collect()
 }
 
@@ -707,7 +847,8 @@ fn save_disk(art: &HashMap<String, CacheEntry>) {
     let Some(p) = disk_path() else {
         return;
     };
-    let Ok(raw) = serde_json::to_string_pretty(art) else {
+    let art = compact(art.clone());
+    let Ok(raw) = serde_json::to_string_pretty(&art) else {
         return;
     };
     let _ = std::fs::write(p, raw);
@@ -783,13 +924,58 @@ mod tests {
             CacheEntry {
                 m: Some(art(Some("sq"), None, Some("sm"))),
                 at: 42,
+                link: None,
             },
         );
-        map.insert("a:xyz".to_owned(), CacheEntry { m: None, at: 43 });
+        map.insert(
+            "a:xyz".to_owned(),
+            CacheEntry {
+                m: None,
+                at: 43,
+                link: None,
+            },
+        );
         let raw = serde_json::to_string(&map).unwrap();
         let back: HashMap<String, CacheEntry> = serde_json::from_str(&raw).unwrap();
         assert_eq!(back["s:abc"].at, 42);
         assert!(back["s:abc"].m.as_ref().unwrap().square_hls.is_some());
         assert!(back["a:xyz"].m.is_none());
+    }
+
+    #[test]
+    fn identical_motion_manifests_collapse_to_one_body() {
+        let shared = art(Some("sq"), Some("tall"), None);
+        let mut map = HashMap::new();
+        for id in ["s:1", "s:2", "a:9"] {
+            map.insert(
+                id.to_owned(),
+                CacheEntry {
+                    m: Some(shared.clone()),
+                    at: 7,
+                    link: None,
+                },
+            );
+        }
+        map.insert(
+            "s:other".to_owned(),
+            CacheEntry {
+                m: Some(art(Some("nope"), None, None)),
+                at: 7,
+                link: None,
+            },
+        );
+        let map = compact(map);
+        assert!(map["a:9"].m.is_some());
+        assert_eq!(map["s:1"].link.as_deref(), Some("a:9"));
+        assert_eq!(map["s:2"].link.as_deref(), Some("a:9"));
+        assert!(map["s:1"].m.is_none());
+        assert!(map["s:other"].m.is_some());
+        assert!(map["s:other"].link.is_none());
+        assert_eq!(
+            manifest(&map, "s:1").and_then(|m| m.square_hls.as_deref()),
+            Some("sq")
+        );
+        assert_eq!(cache_key("1", Some("9")), "a:9");
+        assert_eq!(cache_key("1", None), "s:1");
     }
 }

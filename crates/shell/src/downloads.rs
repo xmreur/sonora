@@ -1,9 +1,11 @@
 //! Sonora-owned download library.
 //!
-//! `<root>/library.json` is the index. Audio and covers live under
-//! `<root>/tracks/<sanitized id>/`. The map key is the catalog id (or the
-//! library id when an upload has no catalog mapping). Directory names are
-//! a sanitized form of that id so a hostile id cannot escape `tracks/`.
+//! `<root>/library.json` is the index. Audio lives under
+//! `<root>/tracks/<sanitized id>/`. Still covers for tracks that share an
+//! album id live once under `<root>/albums/<sanitized album id>/`
+//! (`cover.jpg`, `cover-hd.jpg`); a track with no album id keeps its cover
+//! beside the audio. Directory names are a sanitized form of the id so a
+//! hostile id cannot escape those folders.
 
 use apple_music_core::models::{Artwork, Playlist, PlaylistDetail};
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,7 @@ impl Downloads {
     pub fn new() -> Self {
         let root = default_downloads_dir();
         let library = load_library(&root);
+        share_existing_covers(&root, &library);
         Self {
             root: Mutex::new(root),
             library: Mutex::new(library),
@@ -102,6 +105,7 @@ impl Downloads {
         *root = dir.clone();
         drop(root);
         let loaded = load_library(&dir);
+        share_existing_covers(&dir, &loaded);
         *self.library.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
@@ -211,7 +215,7 @@ impl Downloads {
 
     pub fn cover_file(&self, id: &str) -> Option<PathBuf> {
         let entry = self.entry(id)?;
-        existing_cover(&self.root(), &entry.id)
+        existing_cover(&self.root(), entry.album_id.as_deref(), &entry.id)
     }
 
     pub fn has_lyrics(&self, id: &str) -> bool {
@@ -358,10 +362,20 @@ impl Downloads {
     pub fn remove(&self, id: &str) -> Result<String, String> {
         let root = self.root();
         let mut lib = self.library.lock().unwrap_or_else(|e| e.into_inner());
-        let key = lookup(&lib, id)
-            .map(|e| e.id.clone())
+        let entry = lookup(&lib, id)
+            .cloned()
             .ok_or_else(|| "that track is not downloaded".to_string())?;
+        let key = entry.id.clone();
         lib.tracks.remove(&key);
+        let album_id = entry.album_id.clone();
+        let drop_album = album_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|album| {
+                !lib.tracks
+                    .values()
+                    .any(|e| e.album_id.as_deref() == Some(album))
+            });
         save_library(&root, &lib)?;
         drop(lib);
         let dir = audio_path(&root, &key)
@@ -370,6 +384,14 @@ impl Downloads {
             .unwrap_or_else(|| root.join("tracks").join(sanitize_id(&key)));
         if dir.starts_with(root.join("tracks")) {
             let _ = std::fs::remove_dir_all(&dir);
+        }
+        if drop_album {
+            if let Some(album) = album_id.as_deref() {
+                let album_dir = root.join("albums").join(sanitize_id(album));
+                if album_dir.starts_with(root.join("albums")) {
+                    let _ = std::fs::remove_dir_all(album_dir);
+                }
+            }
         }
         self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(format!("Removed {key}"))
@@ -407,26 +429,95 @@ pub fn audio_path(root: &Path, id: &str) -> PathBuf {
     track_dir(root, id).join("audio.m4a")
 }
 
-pub fn cover_path(root: &Path, id: &str) -> PathBuf {
-    track_dir(root, id).join("cover.jpg")
+fn album_key(album_id: Option<&str>) -> Option<&str> {
+    album_id.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Still covers live once per album. Tracks with no album id keep the
+/// file next to their audio.
+pub fn cover_dir(root: &Path, album_id: Option<&str>, track_id: &str) -> PathBuf {
+    match album_key(album_id) {
+        Some(album) => root.join("albums").join(sanitize_id(album)),
+        None => track_dir(root, track_id),
+    }
+}
+
+pub fn cover_path(root: &Path, album_id: Option<&str>, track_id: &str) -> PathBuf {
+    cover_dir(root, album_id, track_id).join("cover.jpg")
 }
 
 /// Upgraded cover, written beside the original. A distinct file name
 /// matters: the UI caches textures by path, so overwriting `cover.jpg`
 /// would keep painting the old pixels until eviction.
-pub fn cover_hd_path(root: &Path, id: &str) -> PathBuf {
-    track_dir(root, id).join("cover-hd.jpg")
+pub fn cover_hd_path(root: &Path, album_id: Option<&str>, track_id: &str) -> PathBuf {
+    cover_dir(root, album_id, track_id).join("cover-hd.jpg")
 }
 
 /// Best cover on disk: the upgraded fullscreen file when present, else
 /// the original (possibly 600px) one.
-pub fn existing_cover(root: &Path, id: &str) -> Option<PathBuf> {
-    let hd = cover_hd_path(root, id);
+pub fn existing_cover(root: &Path, album_id: Option<&str>, track_id: &str) -> Option<PathBuf> {
+    let hd = cover_hd_path(root, album_id, track_id);
     if hd.is_file() {
         return Some(hd);
     }
-    let basic = cover_path(root, id);
+    let basic = cover_path(root, album_id, track_id);
     basic.is_file().then_some(basic)
+}
+
+/// Move per-track covers onto the shared album file and delete the copies.
+/// Idempotent. Tracks with no album id are left alone.
+pub fn share_existing_covers(root: &Path, lib: &DownloadLibrary) {
+    let mut groups: BTreeMap<&str, Vec<&DownloadEntry>> = BTreeMap::new();
+    for entry in lib.tracks.values() {
+        if let Some(album) = entry.album_id.as_deref().filter(|s| !s.is_empty()) {
+            groups.entry(album).or_default().push(entry);
+        }
+    }
+    for (album, tracks) in groups {
+        let dir = root.join("albums").join(sanitize_id(album));
+        adopt_cover(&dir, "cover-hd.jpg", root, &tracks);
+        adopt_cover(&dir, "cover.jpg", root, &tracks);
+        let hd = dir.join("cover-hd.jpg").is_file();
+        let basic = dir.join("cover.jpg").is_file();
+        if hd {
+            let _ = std::fs::remove_file(dir.join("cover.jpg"));
+        }
+        if !hd && !basic {
+            continue;
+        }
+        for track in tracks {
+            let track_dir = track_dir(root, &track.id);
+            if hd {
+                let _ = std::fs::remove_file(track_dir.join("cover-hd.jpg"));
+            }
+            let _ = std::fs::remove_file(track_dir.join("cover.jpg"));
+        }
+    }
+}
+
+/// First existing per-track file becomes the album file. Later copies are
+/// deleted by the caller once the destination is in place.
+fn adopt_cover(dir: &Path, name: &str, root: &Path, tracks: &[&DownloadEntry]) {
+    let dest = dir.join(name);
+    if dest.is_file() {
+        return;
+    }
+    for track in tracks {
+        let src = track_dir(root, &track.id).join(name);
+        if !src.is_file() {
+            continue;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        if std::fs::rename(&src, &dest).is_ok() {
+            return;
+        }
+        if std::fs::copy(&src, &dest).is_ok() {
+            let _ = std::fs::remove_file(&src);
+            return;
+        }
+    }
 }
 
 pub fn lyrics_path(root: &Path, id: &str) -> PathBuf {
@@ -457,11 +548,14 @@ fn offline_detail_from(
                 // Library ids (`i.*`) resolve to the catalog id the audio
                 // was saved under; play that id so the offline route hits.
                 track.id = entry.id.clone();
-                track.artwork = existing_cover(root, &entry.id).map(|cover| Artwork {
-                    url: cover.display().to_string(),
-                    width: None,
-                    height: None,
-                });
+                track.artwork =
+                    existing_cover(root, entry.album_id.as_deref(), &entry.id).map(|cover| {
+                        Artwork {
+                            url: cover.display().to_string(),
+                            width: None,
+                            height: None,
+                        }
+                    });
             }
             _ => {
                 track.unavailable = true;
@@ -588,11 +682,11 @@ pub fn cover_url(template: &str) -> Option<String> {
 /// a readable JPEG — i.e. the catalog still can replace it. An existing
 /// upgraded file is accepted as-is: if the catalog had no larger source,
 /// retrying on every launch would not help.
-pub fn cover_needs_upgrade(root: &Path, id: &str) -> bool {
-    if cover_hd_path(root, id).is_file() {
+pub fn cover_needs_upgrade(root: &Path, album_id: Option<&str>, id: &str) -> bool {
+    if cover_hd_path(root, album_id, id).is_file() {
         return false;
     }
-    match std::fs::read(cover_path(root, id)) {
+    match std::fs::read(cover_path(root, album_id, id)) {
         Ok(bytes) => jpeg_size(&bytes).is_none_or(|(w, h)| w < COVER_PX || h < COVER_PX),
         Err(_) => true,
     }
@@ -693,23 +787,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tracks").join("123")).unwrap();
         // No cover at all: worth fetching one.
-        assert!(cover_needs_upgrade(&dir, "123"));
+        assert!(cover_needs_upgrade(&dir, None, "123"));
         // The old 600px download: still needs the upgrade.
-        std::fs::write(cover_path(&dir, "123"), jpeg_header(0xC0, 600, 600)).unwrap();
-        assert!(cover_needs_upgrade(&dir, "123"));
-        assert_eq!(existing_cover(&dir, "123"), Some(cover_path(&dir, "123")));
+        std::fs::write(cover_path(&dir, None, "123"), jpeg_header(0xC0, 600, 600)).unwrap();
+        assert!(cover_needs_upgrade(&dir, None, "123"));
+        assert_eq!(
+            existing_cover(&dir, None, "123"),
+            Some(cover_path(&dir, None, "123"))
+        );
         // Once the upgraded file lands, it is preferred and no longer
         // flagged.
-        std::fs::write(cover_hd_path(&dir, "123"), jpeg_header(0xC0, 1200, 1200)).unwrap();
-        assert!(!cover_needs_upgrade(&dir, "123"));
+        std::fs::write(
+            cover_hd_path(&dir, None, "123"),
+            jpeg_header(0xC0, 1200, 1200),
+        )
+        .unwrap();
+        assert!(!cover_needs_upgrade(&dir, None, "123"));
         assert_eq!(
-            existing_cover(&dir, "123"),
-            Some(cover_hd_path(&dir, "123"))
+            existing_cover(&dir, None, "123"),
+            Some(cover_hd_path(&dir, None, "123"))
         );
         // A catalog whose best still is 600px is accepted after one
         // attempt instead of retrying on every launch.
-        std::fs::write(cover_hd_path(&dir, "123"), jpeg_header(0xC0, 600, 600)).unwrap();
-        assert!(!cover_needs_upgrade(&dir, "123"));
+        std::fs::write(
+            cover_hd_path(&dir, None, "123"),
+            jpeg_header(0xC0, 600, 600),
+        )
+        .unwrap();
+        assert!(!cover_needs_upgrade(&dir, None, "123"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -758,7 +863,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sonora-dl-offline-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         write_atomic(&audio_path(&dir, "123"), b"audio").unwrap();
-        let cover = cover_path(&dir, "123");
+        let cover = cover_path(&dir, None, "123");
         write_atomic(&cover, b"jpeg").unwrap();
 
         let mut lib = DownloadLibrary::default();
@@ -839,6 +944,69 @@ mod tests {
         assert_eq!(list[0].track_count, Some(0));
         let reloaded = load_library(&dir);
         assert_eq!(reloaded.playlists.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_tracks_share_one_cover_file() {
+        let dir = std::env::temp_dir().join(format!("sonora-dl-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = DownloadLibrary::default();
+        for id in ["t1", "t2"] {
+            lib.tracks.insert(
+                id.into(),
+                DownloadEntry {
+                    id: id.into(),
+                    title: id.into(),
+                    artist: "A".into(),
+                    album: "Al".into(),
+                    album_id: Some("alb".into()),
+                    duration_ms: 1,
+                    library_id: None,
+                },
+            );
+            write_atomic(&track_dir(&dir, id).join("cover-hd.jpg"), b"same-jpeg").unwrap();
+        }
+        lib.tracks.insert(
+            "solo".into(),
+            DownloadEntry {
+                id: "solo".into(),
+                title: "Solo".into(),
+                artist: "A".into(),
+                album: String::new(),
+                album_id: None,
+                duration_ms: 1,
+                library_id: None,
+            },
+        );
+        write_atomic(&cover_path(&dir, None, "solo"), b"solo").unwrap();
+
+        share_existing_covers(&dir, &lib);
+        let shared = existing_cover(&dir, Some("alb"), "t1").unwrap();
+        assert_eq!(
+            existing_cover(&dir, Some("alb"), "t2").as_ref(),
+            Some(&shared)
+        );
+        assert_eq!(
+            shared.file_name().and_then(|n| n.to_str()),
+            Some("cover-hd.jpg")
+        );
+        assert_eq!(
+            shared
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("alb")
+        );
+        assert_eq!(std::fs::read(&shared).unwrap(), b"same-jpeg");
+        assert!(!track_dir(&dir, "t1").join("cover-hd.jpg").exists());
+        assert!(!track_dir(&dir, "t2").join("cover-hd.jpg").exists());
+        assert_eq!(
+            existing_cover(&dir, None, "solo").unwrap(),
+            cover_path(&dir, None, "solo")
+        );
+        share_existing_covers(&dir, &lib);
+        assert_eq!(existing_cover(&dir, Some("alb"), "t1").unwrap(), shared);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
