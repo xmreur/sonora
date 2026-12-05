@@ -30,6 +30,7 @@ fn main() -> eframe::Result {
             sonora::theme::apply(&cc.egui_ctx);
             let mut app = sonora::app::SonoraApp::new(backend);
             app.init_tray(&cc.egui_ctx);
+            app.start_cover_upgrade(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

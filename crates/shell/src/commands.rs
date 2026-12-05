@@ -2296,7 +2296,12 @@ async fn save_cover_url(root: &std::path::Path, id: &str, template: &str) -> boo
     let Some(url) = crate::downloads::cover_url(template) else {
         return false;
     };
-    let Ok(resp) = cover_http().get(&url).send().await else {
+    fetch_cover_to(&url, &crate::downloads::cover_path(root, id)).await
+}
+
+/// Fetch one concrete cover URL into `target` (atomic write).
+async fn fetch_cover_to(url: &str, target: &std::path::Path) -> bool {
+    let Ok(resp) = cover_http().get(url).send().await else {
         return false;
     };
     if !resp.status().is_success() {
@@ -2305,10 +2310,97 @@ async fn save_cover_url(root: &std::path::Path, id: &str, template: &str) -> boo
     let Ok(body) = resp.bytes().await else {
         return false;
     };
-    if body.is_empty() {
+    if body.is_empty() || crate::downloads::jpeg_size(&body).is_none() {
+        // A 200 that is not a JPEG (error page, truncated body) must not
+        // replace a working cover.
         return false;
     }
-    crate::downloads::write_atomic(&crate::downloads::cover_path(root, id), &body).is_ok()
+    crate::downloads::write_atomic(target, &body).is_ok()
+}
+
+/// One-shot background pass: covers saved by older builds at 600px are
+/// re-fetched at [`crate::downloads::COVER_PX`] and replace the small
+/// file. A missing catalog entry or a network failure leaves the old
+/// cover alone for the next launch; playback never waits on this.
+pub async fn upgrade_download_covers(state: &AppState) {
+    let root = state.downloads.root();
+    let targets: Vec<crate::downloads::DownloadEntry> = state
+        .downloads
+        .list()
+        .into_iter()
+        .filter(|entry| crate::downloads::cover_needs_upgrade(&root, &entry.id))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(dev) = resolve_developer_token(state).await else {
+        return;
+    };
+    let provider = native_provider(state, dev);
+    let storefront = resolve_storefront(state, &provider).await;
+    let Ok(client) = ApiClient::new(&provider, &storefront) else {
+        return;
+    };
+    for entry in targets {
+        let template = match cover_artwork(&client, &entry).await {
+            Ok(Some(template)) => template,
+            Ok(None) => continue,
+            Err(e) => {
+                // Offline or catalog down: stop instead of timing out on
+                // every remaining track. The next launch retries.
+                eprintln!("sonora cover: upgrade stopped at {}: {e}", entry.id);
+                break;
+            }
+        };
+        let Some(url) = crate::downloads::cover_url(&template) else {
+            continue;
+        };
+        let hd = crate::downloads::cover_hd_path(&root, &entry.id);
+        if !fetch_cover_to(&url, &hd).await {
+            continue;
+        }
+        // `existing_cover` now prefers the upgraded file; drop the small
+        // original so the cover is truly replaced.
+        let _ = std::fs::remove_file(crate::downloads::cover_path(&root, &entry.id));
+        eprintln!(
+            "sonora cover: upgraded {} to {}px",
+            entry.id,
+            crate::downloads::COVER_PX
+        );
+    }
+}
+
+/// Artwork template for a saved track: catalog first, library resource as
+/// the fallback (uploads and removed catalog ids live only there).
+async fn cover_artwork(
+    client: &ApiClient<'_>,
+    entry: &crate::downloads::DownloadEntry,
+) -> Result<Option<String>, String> {
+    let mut last_err = None;
+    if !ApiClient::is_library_song_id(&entry.id) {
+        match client.get_song(&entry.id).await {
+            Ok(song) => {
+                if let Some(template) = crate::downloads::artwork_template(&song) {
+                    return Ok(Some(template));
+                }
+            }
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    let library_id = match entry.library_id.clone() {
+        Some(id) => Some(id),
+        None => client.library_song_id_for_catalog(&entry.id).await.ok(),
+    };
+    if let Some(library_id) = library_id {
+        match client.library_song(&library_id).await {
+            Ok(info) => return Ok(info.artwork_url),
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// Duration and embedded cover from the m4a itself, when the catalog

@@ -211,8 +211,7 @@ impl Downloads {
 
     pub fn cover_file(&self, id: &str) -> Option<PathBuf> {
         let entry = self.entry(id)?;
-        let path = cover_path(&self.root(), &entry.id);
-        path.is_file().then_some(path)
+        existing_cover(&self.root(), &entry.id)
     }
 
     pub fn has_lyrics(&self, id: &str) -> bool {
@@ -412,6 +411,24 @@ pub fn cover_path(root: &Path, id: &str) -> PathBuf {
     track_dir(root, id).join("cover.jpg")
 }
 
+/// Upgraded cover, written beside the original. A distinct file name
+/// matters: the UI caches textures by path, so overwriting `cover.jpg`
+/// would keep painting the old pixels until eviction.
+pub fn cover_hd_path(root: &Path, id: &str) -> PathBuf {
+    track_dir(root, id).join("cover-hd.jpg")
+}
+
+/// Best cover on disk: the upgraded fullscreen file when present, else
+/// the original (possibly 600px) one.
+pub fn existing_cover(root: &Path, id: &str) -> Option<PathBuf> {
+    let hd = cover_hd_path(root, id);
+    if hd.is_file() {
+        return Some(hd);
+    }
+    let basic = cover_path(root, id);
+    basic.is_file().then_some(basic)
+}
+
 pub fn lyrics_path(root: &Path, id: &str) -> PathBuf {
     track_dir(root, id).join("lyrics.json")
 }
@@ -440,8 +457,7 @@ fn offline_detail_from(
                 // Library ids (`i.*`) resolve to the catalog id the audio
                 // was saved under; play that id so the offline route hits.
                 track.id = entry.id.clone();
-                let cover = cover_path(root, &entry.id);
-                track.artwork = cover.is_file().then(|| Artwork {
+                track.artwork = existing_cover(root, &entry.id).map(|cover| Artwork {
                     url: cover.display().to_string(),
                     width: None,
                     height: None,
@@ -541,7 +557,11 @@ pub fn artwork_template(v: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Apple artwork template → a concrete 600px JPEG URL.
+/// Size of a saved cover. Big enough for the immersive/fullscreen cover
+/// on a HiDPI screen; the file is what offline playback paints.
+pub const COVER_PX: u32 = 1200;
+
+/// Apple artwork template → a concrete fullscreen-sized JPEG URL.
 pub fn cover_url(template: &str) -> Option<String> {
     let mut template = template.trim().to_string();
     if template.is_empty() {
@@ -553,14 +573,71 @@ pub fn cover_url(template: &str) -> Option<String> {
     if !(template.starts_with("http://") || template.starts_with("https://")) {
         return None;
     }
+    let size = COVER_PX.to_string();
     Some(
         template
-            .replace("{w}", "600")
-            .replace("{h}", "600")
+            .replace("{w}", &size)
+            .replace("{h}", &size)
             .replace("{c}", "bb")
             .replace("{f}", "jpg")
             .replace("{q}", "60"),
     )
+}
+
+/// True when the saved cover is smaller than [`COVER_PX`], missing, or not
+/// a readable JPEG — i.e. the catalog still can replace it. An existing
+/// upgraded file is accepted as-is: if the catalog had no larger source,
+/// retrying on every launch would not help.
+pub fn cover_needs_upgrade(root: &Path, id: &str) -> bool {
+    if cover_hd_path(root, id).is_file() {
+        return false;
+    }
+    match std::fs::read(cover_path(root, id)) {
+        Ok(bytes) => jpeg_size(&bytes).is_none_or(|(w, h)| w < COVER_PX || h < COVER_PX),
+        Err(_) => true,
+    }
+}
+
+/// Width × height from a JPEG start-of-frame header. Header-only scan;
+/// pixels are never decoded.
+pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        // Fill bytes can precede a marker.
+        let mut m = i + 1;
+        while bytes.get(m) == Some(&0xFF) {
+            m += 1;
+        }
+        let marker = *bytes.get(m)?;
+        i = m + 1;
+        if marker == 0xD9 {
+            return None;
+        }
+        // Standalone markers carry no length field.
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let len = u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]) as usize;
+        if len < 2 || i.checked_add(len)? > bytes.len() {
+            return None;
+        }
+        // SOF0–SOF15, minus DHT (C4), JPG (C8) and DAC (CC).
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let seg = bytes.get(i + 2..i + len)?;
+            let height = u16::from_be_bytes([*seg.get(1)?, *seg.get(2)?]);
+            let width = u16::from_be_bytes([*seg.get(3)?, *seg.get(4)?]);
+            return (width > 0 && height > 0).then_some((u32::from(width), u32::from(height)));
+        }
+        i += len;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -581,6 +658,59 @@ mod tests {
         );
         assert!(path.starts_with(root));
         assert!(!path.components().any(|c| matches!(c, Component::ParentDir)));
+    }
+
+    #[test]
+    fn cover_url_requests_a_fullscreen_sized_still() {
+        let url = cover_url("https://x/{w}x{h}{c}.{f}?q={q}").unwrap();
+        assert_eq!(url, "https://x/1200x1200bb.jpg?q=60");
+    }
+
+    /// Minimal JPEG header: SOI, an APP0 segment, then a SOF marker with
+    /// the given dimensions. Enough for the header-only size scan.
+    fn jpeg_header(marker: u8, width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8];
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+        bytes.extend_from_slice(&[0xFF, marker, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        bytes
+    }
+
+    #[test]
+    fn jpeg_size_reads_the_frame_header() {
+        assert_eq!(jpeg_size(&jpeg_header(0xC0, 600, 600)), Some((600, 600)));
+        // Progressive JPEGs use SOF2; both are valid frames.
+        assert_eq!(jpeg_size(&jpeg_header(0xC2, 1200, 900)), Some((1200, 900)));
+        assert_eq!(jpeg_size(b"not a jpeg"), None);
+    }
+
+    #[test]
+    fn small_covers_are_upgraded_and_hd_wins() {
+        let dir = std::env::temp_dir().join(format!("sonora-cover-hd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tracks").join("123")).unwrap();
+        // No cover at all: worth fetching one.
+        assert!(cover_needs_upgrade(&dir, "123"));
+        // The old 600px download: still needs the upgrade.
+        std::fs::write(cover_path(&dir, "123"), jpeg_header(0xC0, 600, 600)).unwrap();
+        assert!(cover_needs_upgrade(&dir, "123"));
+        assert_eq!(existing_cover(&dir, "123"), Some(cover_path(&dir, "123")));
+        // Once the upgraded file lands, it is preferred and no longer
+        // flagged.
+        std::fs::write(cover_hd_path(&dir, "123"), jpeg_header(0xC0, 1200, 1200)).unwrap();
+        assert!(!cover_needs_upgrade(&dir, "123"));
+        assert_eq!(
+            existing_cover(&dir, "123"),
+            Some(cover_hd_path(&dir, "123"))
+        );
+        // A catalog whose best still is 600px is accepted after one
+        // attempt instead of retrying on every launch.
+        std::fs::write(cover_hd_path(&dir, "123"), jpeg_header(0xC0, 600, 600)).unwrap();
+        assert!(!cover_needs_upgrade(&dir, "123"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -947,6 +947,7 @@ impl SonoraApp {
 
     fn render_classic(&mut self, ui: &mut egui::Ui, full: Rect, tweening: bool) {
         let art = self.fs_art();
+        let art_fallback = self.current_art_local();
         self.fs_note_palette(ui, art.as_deref(), 600);
 
         // Ambient radial glow (old `radial-gradient(120% 100% at 50% 0%)`,
@@ -969,10 +970,14 @@ impl SonoraApp {
         // Animated cover (old `#fsCoverVideo`): square-first rendition,
         // following playback; the still shows until the first frame lands.
         let cover = self.motion_cover(Slot::Fs).or_else(|| {
-            art.as_ref().and_then(|a| {
+            art.as_deref().and_then(|a| {
                 self.covers.pin(a, 600);
+                if let Some(f) = &art_fallback {
+                    self.covers.pin(f, 600);
+                }
                 let ctx = ui.ctx().clone();
-                self.covers.get(&ctx, &self.backend, a, 600)
+                self.covers
+                    .get_fallback(&ctx, &self.backend, a, art_fallback.as_deref(), 600)
             })
         });
 
@@ -1081,6 +1086,7 @@ impl SonoraApp {
 
     fn render_immersive(&mut self, ui: &mut egui::Ui, full: Rect, animating: bool) {
         let art = self.fs_art();
+        let art_fallback = self.current_art_local();
         self.fs_note_palette(ui, art.as_deref(), 600);
 
         let bg = self.settings.im_bg;
@@ -1231,8 +1237,12 @@ impl SonoraApp {
         };
         let still_tex = if let Some(a) = &art {
             self.covers.pin(a, 800);
+            if let Some(f) = &art_fallback {
+                self.covers.pin(f, 800);
+            }
             let ctx = ui.ctx().clone();
-            self.covers.get(&ctx, &self.backend, a, 800)
+            self.covers
+                .get_fallback(&ctx, &self.backend, a, art_fallback.as_deref(), 800)
         } else {
             None
         };
