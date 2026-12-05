@@ -19,6 +19,10 @@ pub struct Track {
     pub artist: String,
     #[serde(default)]
     pub album: String,
+    /// Catalog album id when the track was loaded with its album. Cover
+    /// files and animated-cover manifests key off it so siblings share one.
+    #[serde(default)]
+    pub album_id: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<u64>,
     #[serde(default)]
@@ -435,6 +439,7 @@ pub fn parse_track_item(item: &serde_json::Value) -> Track {
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string(),
+        album_id: None,
         duration_ms: attrs
             .and_then(|a| a.get("durationInMillis"))
             .and_then(|n| n.as_u64()),
@@ -756,10 +761,18 @@ pub fn parse_album_detail(json: &serde_json::Value) -> Option<AlbumDetail> {
     let item = json.get("data")?.as_array()?.first()?;
     let mut album = parse_album_item(item);
     album.motion = parse_motion_artwork(item);
-    Some(AlbumDetail {
-        album,
-        tracks: parse_relationship_tracks(item),
-    })
+    let mut tracks = parse_relationship_tracks(item);
+    // One still per album: siblings paint the album artwork (one thumb
+    // file, one texture) and carry the id motion covers are keyed by.
+    if !album.id.is_empty() {
+        for track in &mut tracks {
+            track.album_id = Some(album.id.clone());
+            if album.artwork.is_some() {
+                track.artwork = album.artwork.clone();
+            }
+        }
+    }
+    Some(AlbumDetail { album, tracks })
 }
 
 /// `attributes.editorialNotes` as one plain paragraph. `short` wins;
@@ -1759,6 +1772,22 @@ mod tests {
         assert_eq!(d.album.title, "Al");
         assert_eq!(d.tracks.len(), 1);
         assert_eq!(d.tracks[0].id, "t1");
+        assert_eq!(d.tracks[0].album_id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn album_tracks_share_the_album_still() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"data":[{"id":"a1","attributes":{"name":"Al","artwork":{"url":"https://x/{w}x{h}bb.jpg","width":1000,"height":1000}},"relationships":{"tracks":{"data":[{"id":"t1","attributes":{"name":"One","artwork":{"url":"https://x/track.jpg","width":100,"height":100}}},{"id":"t2","attributes":{"name":"Two"}}]}}}]}"#,
+        )
+        .unwrap();
+        let d = parse_album_detail(&v).unwrap();
+        assert_eq!(
+            d.tracks[0].artwork.as_ref().map(|a| a.url.as_str()),
+            Some("https://x/{w}x{h}bb.jpg")
+        );
+        assert_eq!(d.tracks[0].artwork, d.tracks[1].artwork);
+        assert_eq!(d.tracks[1].album_id.as_deref(), Some("a1"));
     }
 
     #[test]

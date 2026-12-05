@@ -683,9 +683,13 @@ impl<'a> ApiClient<'a> {
     }
 
     /// Animated cover for a song, resolved through its album
-    /// (`relationships.albums`). Library-song ids are mapped to catalog
-    /// ids first. `None` when the song/album has no motion art.
-    pub async fn song_motion_artwork(&self, song_id: &str) -> Result<Option<MotionArtwork>> {
+    /// (`relationships.albums`), plus that album id so callers store one
+    /// manifest per album. Library-song ids are mapped to catalog ids
+    /// first. Art is `None` when the song/album has no motion art.
+    pub async fn song_motion_artwork(
+        &self,
+        song_id: &str,
+    ) -> Result<(Option<String>, Option<MotionArtwork>)> {
         let catalog_id = if Self::is_library_song_id(song_id) {
             self.catalog_id_for_library_song(song_id)
                 .await
@@ -706,8 +710,11 @@ impl<'a> ApiClient<'a> {
             .and_then(|i| i.get("id"))
             .and_then(|id| id.as_str());
         match album_id {
-            Some(id) => self.album_motion_artwork(id).await,
-            None => Ok(None),
+            Some(id) => {
+                let art = self.album_motion_artwork(id).await?;
+                Ok((Some(id.to_string()), art))
+            }
+            None => Ok((None, None)),
         }
     }
 

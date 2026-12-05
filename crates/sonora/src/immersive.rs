@@ -907,7 +907,7 @@ impl SonoraApp {
             return None;
         }
         let tid = self.now_playing_id()?;
-        let key = format!("s:{tid}");
+        let key = self.motion_cache_key(&tid);
         let url = self.motion.url(&key, slot);
         self.motion.demand(slot, &key, url.as_deref());
         self.motion.tex(slot, &key)
@@ -1165,7 +1165,7 @@ impl SonoraApp {
         // animation. The previous track's texture is held across changes.
         let dt = ui.ctx().input(|i| i.stable_dt);
         let track = self.now_playing_id();
-        let motion_key = track.as_ref().map(|id| format!("s:{id}"));
+        let motion_key = track.as_ref().map(|id| self.motion_cache_key(id));
         let blend_tex = if blended {
             motion_key
                 .as_deref()

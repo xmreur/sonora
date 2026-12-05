@@ -4465,7 +4465,7 @@ impl SonoraApp {
             card.cover = tracks
                 .iter()
                 .find_map(|track| {
-                    shell::downloads::existing_cover(&root, &track.id)
+                    shell::downloads::existing_cover(&root, track.album_id.as_deref(), &track.id)
                         .map(|path| path.display().to_string())
                 })
                 .and_then(|path| self.covers.get(ui.ctx(), &self.backend, &path, 300));
@@ -4497,7 +4497,7 @@ impl SonoraApp {
         let named = tracks.iter().any(|t| t.album == album);
         let root = self.backend.state.downloads.root();
         let cover = tracks.iter().find_map(|track| {
-            shell::downloads::existing_cover(&root, &track.id)
+            shell::downloads::existing_cover(&root, track.album_id.as_deref(), &track.id)
                 .map(|path| path.display().to_string())
         });
         let cover = cover.and_then(|path| self.covers.get(ui.ctx(), &self.backend, &path, 300));
@@ -5518,7 +5518,8 @@ fn download_mirrors(
     tracks
         .iter()
         .map(|track| {
-            let cover = shell::downloads::existing_cover(root, &track.id);
+            let cover =
+                shell::downloads::existing_cover(root, track.album_id.as_deref(), &track.id);
             MirrorEntry {
                 item: QueueItem {
                     id: track.id.clone(),

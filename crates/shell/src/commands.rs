@@ -658,15 +658,21 @@ pub async fn get_album(
     Ok(d)
 }
 
+pub struct MotionFetch {
+    pub album_id: Option<String>,
+    pub art: Option<apple_music_core::models::MotionArtwork>,
+}
+
 /// Animated album cover (Apple Motion) for a song (resolved through its
-/// album) or an album id directly. `None` means no motion art — play the
-/// static artwork. Errors surface as strings; the UI treats them the same
-/// as "no motion" and keeps static art.
+/// album) or an album id directly. `art: None` means no motion art — play
+/// the static artwork. Errors surface as strings; the UI treats them the
+/// same as "no motion" and keeps static art.
+
 pub async fn motion_artwork(
     state: &AppState,
     song_id: Option<String>,
     album_id: Option<String>,
-) -> Result<Option<apple_music_core::models::MotionArtwork>, String> {
+) -> Result<MotionFetch, String> {
     let dev = resolve_developer_token(state).await?;
     let provider = ResolvedProvider {
         dev,
@@ -674,18 +680,24 @@ pub async fn motion_artwork(
     };
     let storefront = resolve_storefront(state, &provider).await;
     let client = ApiClient::new(&provider, &storefront).map_err(|e| e.to_string())?;
-    let art = if let Some(album) = album_id.filter(|s| !s.trim().is_empty()) {
-        client.album_motion_artwork(&album).await
+    let (album_id, mut art) = if let Some(album) = album_id.filter(|s| !s.trim().is_empty()) {
+        let art = client
+            .album_motion_artwork(&album)
+            .await
+            .map_err(|e| e.to_string())?;
+        (Some(album), art)
     } else if let Some(song) = song_id.filter(|s| !s.trim().is_empty()) {
-        client.song_motion_artwork(&song).await
+        client
+            .song_motion_artwork(&song)
+            .await
+            .map_err(|e| e.to_string())?
     } else {
-        Ok(None)
+        (None, None)
     };
-    let mut art = art.map_err(|e| e.to_string())?;
     if let Some(ma) = art.as_mut() {
         resolve_motion_variants(ma).await;
     }
-    Ok(art)
+    Ok(MotionFetch { album_id, art })
 }
 
 /// Replace every motion HLS URL with a directly playable variant when it
@@ -2251,7 +2263,7 @@ async fn download_one(state: &AppState, source_id: &str) -> Result<(), String> {
     crate::downloads::write_atomic(&crate::downloads::audio_path(&root, &catalog_id), &bytes)?;
     let mut wrote_cover = false;
     if let Some(template) = artwork.as_deref() {
-        wrote_cover = save_cover_url(&root, &catalog_id, template).await;
+        wrote_cover = save_cover_url(&root, entry.album_id.as_deref(), &catalog_id, template).await;
     }
     let (file_duration, embedded) = read_m4a_tags(&bytes);
     if entry.duration_ms == 0 && file_duration > 0 {
@@ -2259,10 +2271,10 @@ async fn download_one(state: &AppState, source_id: &str) -> Result<(), String> {
     }
     if !wrote_cover {
         if let Some(jpeg) = embedded {
-            let _ = crate::downloads::write_atomic(
-                &crate::downloads::cover_path(&root, &catalog_id),
-                &jpeg,
-            );
+            let path = crate::downloads::cover_path(&root, entry.album_id.as_deref(), &catalog_id);
+            if !path.is_file() {
+                let _ = crate::downloads::write_atomic(&path, &jpeg);
+            }
         }
     }
     entry.id = catalog_id.clone();
@@ -2292,11 +2304,19 @@ fn apply_library_gaps(
     info.artwork_url.clone()
 }
 
-async fn save_cover_url(root: &std::path::Path, id: &str, template: &str) -> bool {
+async fn save_cover_url(
+    root: &std::path::Path,
+    album_id: Option<&str>,
+    id: &str,
+    template: &str,
+) -> bool {
+    if !crate::downloads::cover_needs_upgrade(root, album_id, id) {
+        return true;
+    }
     let Some(url) = crate::downloads::cover_url(template) else {
         return false;
     };
-    fetch_cover_to(&url, &crate::downloads::cover_path(root, id)).await
+    fetch_cover_to(&url, &crate::downloads::cover_path(root, album_id, id)).await
 }
 
 /// Fetch one concrete cover URL into `target` (atomic write).
@@ -2324,11 +2344,23 @@ async fn fetch_cover_to(url: &str, target: &std::path::Path) -> bool {
 /// cover alone for the next launch; playback never waits on this.
 pub async fn upgrade_download_covers(state: &AppState) {
     let root = state.downloads.root();
+    let mut seen = std::collections::HashSet::new();
     let targets: Vec<crate::downloads::DownloadEntry> = state
         .downloads
         .list()
         .into_iter()
-        .filter(|entry| crate::downloads::cover_needs_upgrade(&root, &entry.id))
+        .filter(|entry| {
+            if !crate::downloads::cover_needs_upgrade(&root, entry.album_id.as_deref(), &entry.id) {
+                return false;
+            }
+            // One fetch per album file. Siblings share that path.
+            let key = entry
+                .album_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.id.clone());
+            seen.insert(key)
+        })
         .collect();
     if targets.is_empty() {
         return;
@@ -2355,13 +2387,17 @@ pub async fn upgrade_download_covers(state: &AppState) {
         let Some(url) = crate::downloads::cover_url(&template) else {
             continue;
         };
-        let hd = crate::downloads::cover_hd_path(&root, &entry.id);
+        let hd = crate::downloads::cover_hd_path(&root, entry.album_id.as_deref(), &entry.id);
         if !fetch_cover_to(&url, &hd).await {
             continue;
         }
         // `existing_cover` now prefers the upgraded file; drop the small
         // original so the cover is truly replaced.
-        let _ = std::fs::remove_file(crate::downloads::cover_path(&root, &entry.id));
+        let _ = std::fs::remove_file(crate::downloads::cover_path(
+            &root,
+            entry.album_id.as_deref(),
+            &entry.id,
+        ));
         eprintln!(
             "sonora cover: upgraded {} to {}px",
             entry.id,

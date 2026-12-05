@@ -514,6 +514,8 @@ pub struct PlayerUi {
     /// keeps ids only, so the player bar resolves its cover through this
     /// map (populated from every list the UI plays from).
     pub art_by_track: HashMap<String, String>,
+    /// Catalog album id per track id, so motion covers key once per album.
+    pub album_by_track: HashMap<String, String>,
     /// In-flight `player_play` outcome (message → status, id adoption).
     pub play: Pending<PlayOutcome>,
     /// In-flight radio fill (fetch → append as autoplay entries).
@@ -597,6 +599,7 @@ impl Default for PlayerUi {
             index: None,
             dead: HashSet::new(),
             art_by_track: HashMap::new(),
+            album_by_track: HashMap::new(),
             play: Pending::default(),
             radio: Pending::default(),
             status: Pending::default(),
@@ -650,6 +653,11 @@ impl PlayerUi {
                         .entry(t.id.clone())
                         .or_insert_with(|| a.url.clone());
                 }
+            }
+            if let Some(album) = t.album_id.as_deref().filter(|s| !s.is_empty()) {
+                self.album_by_track
+                    .entry(t.id.clone())
+                    .or_insert_with(|| album.to_string());
             }
         }
     }
@@ -1195,6 +1203,38 @@ impl SonoraApp {
         prefer_display_art(raw, self.current_art_local())
     }
 
+    pub(crate) fn motion_album(&self, song_id: &str) -> Option<String> {
+        self.player
+            .album_by_track
+            .get(song_id)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.backend
+                    .state
+                    .downloads
+                    .entry(song_id)
+                    .and_then(|e| e.album_id)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Album key when that manifest is the one to fetch or show. A song
+    /// key already on disk (older builds cached per track) keeps working
+    /// offline; the bodies are still collapsed to one copy on load.
+    pub(crate) fn motion_cache_key(&self, song_id: &str) -> String {
+        let song_key = format!("s:{song_id}");
+        let Some(album) = self.motion_album(song_id) else {
+            return song_key;
+        };
+        let album_key = crate::motion::cache_key(song_id, Some(album.as_str()));
+        if self.motion.cached(&album_key) || !self.motion.cached(&song_key) {
+            album_key
+        } else {
+            song_key
+        }
+    }
+
     /// Saved cover for the current track, when it is downloaded. Callers
     /// paint it until the sized catalog template lands, or in its place
     /// when that fetch fails offline.
@@ -1261,6 +1301,12 @@ impl SonoraApp {
         self.player.queue[i].item.id = pid.clone();
         if let Some(art) = self.player.art_by_track.get(&old).cloned() {
             self.player.art_by_track.entry(pid.clone()).or_insert(art);
+        }
+        if let Some(album) = self.player.album_by_track.get(&old).cloned() {
+            self.player
+                .album_by_track
+                .entry(pid.clone())
+                .or_insert(album);
         }
         self.log_dbg(format!("play resolved {old} → {pid}"));
         if self.jam.is_host() {

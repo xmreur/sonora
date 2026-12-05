@@ -3257,10 +3257,17 @@ impl eframe::App for SonoraApp {
         // included: the manifest is catalog data, not the saved file, and
         // a transient failure is retried instead of being cached.
         let track = self.now_playing_id();
+        let key = track.as_deref().map(|id| self.motion_cache_key(id));
+        let album = key
+            .as_deref()
+            .filter(|k| k.starts_with("a:"))
+            .and_then(|_| track.as_deref().and_then(|id| self.motion_album(id)));
         self.motion.note_track(
             ctx,
             &self.backend,
             track.as_deref(),
+            key.as_deref(),
+            album.as_deref(),
             self.settings.motion_covers,
         );
         let tick_at = std::time::Instant::now();
