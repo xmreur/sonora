@@ -710,8 +710,8 @@ pub(crate) struct LibraryUi {
     pub files_shelf: Shelf,
     /// Album open inside Downloads. Empty shows the shelf.
     pub downloads_album: String,
-    /// Album open inside Files. Empty shows the shelf.
-    pub files_album: String,
+    /// Open Files page. `None` shows the shelf.
+    pub files_open: FilesOpen,
 }
 
 /// Albums grid or flat song list, the same split Apple Music and Spotify
@@ -721,6 +721,17 @@ pub(crate) enum Shelf {
     #[default]
     Albums,
     Songs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) enum FilesOpen {
+    #[default]
+    None,
+    Album(String),
+    /// Album tag empty; every track in the group has this trimmed artist.
+    Singles(String),
+    /// Album and artist both empty. Value is `LocalTrack::id`.
+    Loose(String),
 }
 
 fn search_id() -> egui::Id {
