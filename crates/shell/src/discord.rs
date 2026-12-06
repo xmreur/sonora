@@ -40,12 +40,10 @@ pub struct PresencePayload {
     pub duration_ms: u64,
 }
 
-/// Start/end unix seconds for the progress bar. `None` end when the
-/// duration is unknown (live/unspecified length).
-pub fn presence_window(position_ms: u64, duration_ms: u64, now_unix: i64) -> (i64, Option<i64>) {
-    let start = (now_unix - (position_ms / 1000) as i64).max(0);
-    let end = (duration_ms > 0).then(|| start.saturating_add((duration_ms / 1000) as i64));
-    (start, end)
+/// Unix start so Discord counts listened time (`now - position`).
+/// No end timestamp: Discord shows time remaining when one is set.
+pub fn presence_start(position_ms: u64, now_unix: i64) -> i64 {
+    (now_unix - (position_ms / 1000) as i64).max(0)
 }
 
 fn unix_now() -> i64 {
@@ -130,11 +128,7 @@ impl DiscordManager {
             }
             inner.client = Some(client);
         }
-        let (start, end) = presence_window(payload.position_ms, payload.duration_ms, unix_now());
-        let mut timestamps = Timestamps::new().start(start);
-        if let Some(end) = end {
-            timestamps = timestamps.end(end);
-        }
+        let timestamps = Timestamps::new().start(presence_start(payload.position_ms, unix_now()));
         let activity = Activity::new()
             .details(payload.title.trim())
             .state(if payload.artist.trim().is_empty() {
@@ -185,13 +179,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_math() {
-        // 90s into a 240s track at t=1000 → start 910, end 1150.
-        assert_eq!(presence_window(90_000, 240_000, 1000), (910, Some(1150)));
-        // Unknown duration → start only.
-        assert_eq!(presence_window(5_000, 0, 100), (95, None));
+    fn start_is_listened_offset() {
+        // 90s into a track at t=1000 → start 910, Discord shows 1:30 elapsed.
+        assert_eq!(presence_start(90_000, 1000), 910);
+        assert_eq!(presence_start(5_000, 100), 95);
         // Position past now saturates instead of going negative.
-        assert_eq!(presence_window(9_999_000, 0, 10), (0, None));
+        assert_eq!(presence_start(9_999_000, 10), 0);
     }
 
     #[test]
