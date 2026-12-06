@@ -81,6 +81,11 @@ pub struct ImmersiveUi {
     ambient: Color32,
     /// Pale-cover flag (brighter lyrics + stronger scrim).
     light: bool,
+    /// Background brightness, eased with the palette. 1, or 0.55 when the
+    /// cover is near-white (spicy `brightness(0.55)` on the art layer only).
+    bg_gain: f32,
+    gain_from: f32,
+    gain_to: f32,
     /// Artwork template the current palette/ambient came from.
     last_art: Option<String>,
     /// Flow blobs + the track they were seeded for.
@@ -128,6 +133,9 @@ impl Default for ImmersiveUi {
             tween: None,
             ambient: DEFAULT_AMBIENT,
             light: false,
+            bg_gain: 1.0,
+            gain_from: 1.0,
+            gain_to: 1.0,
             last_art: None,
             blobs: Vec::new(),
             flow_track: None,
@@ -178,6 +186,8 @@ impl ImmersiveUi {
         self.tween = Some((self.render, to, Instant::now()));
         self.ambient = pal.ambient();
         self.light = pal.light;
+        self.gain_from = self.bg_gain;
+        self.gain_to = background_gain(pal.avg_rgb, pal.avg_lum);
     }
 
     /// Step the palette tween (old `stepImPaletteTween`) — easeInOutQuad
@@ -195,8 +205,10 @@ impl ImmersiveUi {
                 slot[ch] = from[i][ch] + (t[ch] - from[i][ch]) * e;
             }
         }
+        self.bg_gain = self.gain_from + (self.gain_to - self.gain_from) * e;
         if k >= 1.0 {
             self.render = to;
+            self.bg_gain = self.gain_to;
             self.tween = None;
             false
         } else {
@@ -206,7 +218,7 @@ impl ImmersiveUi {
 
     fn palette_color(&self, i: usize) -> Color32 {
         let col = self.render[i % self.render.len()];
-        Color32::from_rgb(col[0] as u8, col[1] as u8, col[2] as u8)
+        Color32::from_rgb(col[0] as u8, col[1] as u8, col[2] as u8).gamma_multiply(self.bg_gain)
     }
 
     /// Effective scrim strength (old `applyImmersiveLightBgClass`): a pale
@@ -428,16 +440,22 @@ fn soft_blob(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32,
 /// Stretch a small cover texture across `rect`. `blur` (the settings
 /// slider, 0..=40) stacks offset copies so the 48px still is softer than
 /// a single bilinear stretch.
-fn paint_cover_fill(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, blur: f32) {
+fn paint_cover_fill(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex: &TextureHandle,
+    blur: f32,
+    tint: Color32,
+) {
     let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
     if blur < 0.5 {
-        painter.image(tex.id(), rect, uv, Color32::WHITE);
+        painter.image(tex.id(), rect, uv, tint);
         return;
     }
     let radius = blur.clamp(0.0, 40.0);
     const STEPS: usize = 8;
     let alpha = 1.0 / (STEPS as f32 + 1.0);
-    painter.image(tex.id(), rect, uv, Color32::WHITE.gamma_multiply(alpha));
+    painter.image(tex.id(), rect, uv, tint.gamma_multiply(alpha));
     for i in 0..STEPS {
         let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
         let offset = vec2(a.cos(), a.sin()) * radius;
@@ -445,14 +463,20 @@ fn paint_cover_fill(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, bl
             tex.id(),
             rect.translate(offset),
             uv,
-            Color32::WHITE.gamma_multiply(alpha),
+            tint.gamma_multiply(alpha),
         );
     }
 }
 
 /// `object-fit: cover` for a sharp texture: UVs are cropped so the image
 /// fills `rect` without distortion (old `#imBgVideo` over the full bleed).
-fn paint_cover_crop(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, blur: f32) {
+fn paint_cover_crop(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex: &TextureHandle,
+    blur: f32,
+    tint: Color32,
+) {
     let [tw, th] = tex.size();
     if tw == 0 || th == 0 || rect.height() <= 0.0 || rect.width() <= 0.0 {
         return;
@@ -470,17 +494,17 @@ fn paint_cover_crop(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, bl
     };
     let draw = |rect: Rect, tint: Color32| painter.image(tex.id(), rect, uv, tint);
     if blur < 0.5 {
-        draw(rect, Color32::WHITE);
+        draw(rect, tint);
         return;
     }
     let radius = blur.clamp(0.0, 40.0);
     const STEPS: usize = 8;
     let alpha = 1.0 / (STEPS as f32 + 1.0);
-    draw(rect, Color32::WHITE.gamma_multiply(alpha));
+    draw(rect, tint.gamma_multiply(alpha));
     for i in 0..STEPS {
         let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
         let offset = vec2(a.cos(), a.sin()) * radius;
-        draw(rect.translate(offset), Color32::WHITE.gamma_multiply(alpha));
+        draw(rect.translate(offset), tint.gamma_multiply(alpha));
     }
 }
 
@@ -670,6 +694,22 @@ fn qfont(size: f32) -> f32 {
 fn smooth01(k: f32) -> f32 {
     let k = k.clamp(0.0, 1.0);
     k * k * (3.0 - 2.0 * k)
+}
+
+/// Spicy Lyrics' static background is `brightness(0.55)` on the artwork
+/// layer (`StaticBackground` in spicy-dynamic-bg.css), so white type is
+/// never painted on a white field. The filter is the whole background,
+/// not a panel behind the words. Only a near-white, near-neutral cover
+/// gets it. A colored cover that is already readable stays at 1.
+fn background_gain(avg_rgb: [f32; 3], avg_lum: f32) -> f32 {
+    let max = avg_rgb[0].max(avg_rgb[1]).max(avg_rgb[2]);
+    let min = avg_rgb[0].min(avg_rgb[1]).min(avg_rgb[2]);
+    let sat = if max <= 1e-4 { 0.0 } else { (max - min) / max };
+    if avg_lum >= 0.45 && sat <= 0.2 {
+        0.55
+    } else {
+        1.0
+    }
 }
 
 /// Readability shadow under the bottom-left metadata and transport, as a
@@ -1114,6 +1154,7 @@ impl SonoraApp {
         // stays underneath as the fallback (no cover pixels yet, paused
         // before the first frame, or a permanent GL failure).
         if self.tick_dynamic_bg(ui, art.as_deref()) {
+            kawarp::set_brightness(self.fs.bg_gain);
             ui.painter().add(kawarp::paint_callback(full));
         }
 
@@ -1141,12 +1182,13 @@ impl SonoraApp {
                 .then(|| self.motion_cover(Slot::ImBg))
                 .flatten();
             let blur = self.settings.im_blur;
+            let tint = Color32::WHITE.gamma_multiply(self.fs.bg_gain);
             if let Some(tex) = motion_bg {
-                paint_cover_crop(ui.painter(), full, &tex, blur);
+                paint_cover_crop(ui.painter(), full, &tex, blur, tint);
             } else if let Some(a) = &art {
                 let ctx = ui.ctx().clone();
                 if let Some(tex) = self.covers.get(&ctx, &self.backend, a, 48) {
-                    paint_cover_fill(ui.painter(), full, &tex, blur);
+                    paint_cover_fill(ui.painter(), full, &tex, blur, tint);
                 }
             }
         }
@@ -1938,6 +1980,34 @@ mod tests {
         fs.note_art(Some("art://pale"), Some(&pal));
         assert!((fs.dim(0.55, false) - 0.77).abs() < 1e-4);
         assert!((fs.dim(0.55, true) - 0.55).abs() < 1e-4);
+    }
+
+    #[test]
+    fn near_white_cover_dims_only_the_background() {
+        assert_eq!(background_gain([1.0, 1.0, 1.0], 1.0), 0.55);
+        assert_eq!(background_gain([0.86, 0.86, 0.86], 0.7), 0.55);
+        // Warm sunset: readable already, left alone.
+        assert_eq!(background_gain([0.77, 0.64, 0.45], 0.5), 1.0);
+        assert_eq!(background_gain([0.8, 0.12, 0.1], 0.3), 1.0);
+        assert_eq!(background_gain([0.1, 0.1, 0.1], 0.08), 1.0);
+    }
+
+    #[test]
+    fn white_cover_gain_eases_with_the_palette() {
+        let mut fs = ImmersiveUi::default();
+        let pal = CoverPalette {
+            colors: vec![[250.0, 250.0, 250.0]],
+            avg_rgb: [0.98, 0.98, 0.98],
+            avg_lum: 0.95,
+            light: true,
+        };
+        fs.note_art(Some("art://white"), Some(&pal));
+        assert!((fs.bg_gain - 1.0).abs() < 1e-5);
+        if let Some(t) = fs.tween.as_mut() {
+            t.2 = Instant::now() - std::time::Duration::from_millis(2000);
+        }
+        assert!(!fs.tick());
+        assert!((fs.bg_gain - 0.55).abs() < 1e-5);
     }
 
     #[test]
