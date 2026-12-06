@@ -134,6 +134,7 @@ uniform float u_intensity;
 uniform float u_saturation;
 uniform float u_dithering;
 uniform float u_scale;
+uniform float u_brightness;
 uniform vec2 u_resolution;
 
 vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -205,6 +206,7 @@ void main() {
     vec2 pixelPos = floor(v_texCoord * u_resolution);
     float noise = hash(vec3(pixelPos, floor(u_time * 60.0)));
     color.rgb += (noise - 0.5) * u_dithering;
+    color.rgb *= u_brightness;
 
     fragColor = color;
 }
@@ -291,6 +293,8 @@ struct Meta {
     advance: bool,
     last_tick: Instant,
     speed: Speed,
+    /// CSS `brightness()` on the warp. 1 leaves the cover alone.
+    brightness: f32,
 }
 
 impl Meta {
@@ -301,6 +305,7 @@ impl Meta {
             advance: false,
             last_tick: Instant::now(),
             speed: Speed::new(),
+            brightness: 1.0,
         }
     }
 }
@@ -341,6 +346,7 @@ struct OutProg {
     dithering: glow::UniformLocation,
     scale: glow::UniformLocation,
     resolution: glow::UniformLocation,
+    brightness: glow::UniformLocation,
 }
 
 struct Progs {
@@ -443,6 +449,11 @@ pub fn update(key: &str, pixels: Option<egui::ColorImage>, energy: f32, advance:
         }
     });
 }
+/// Artwork-layer brightness for the next paint. Spicy Lyrics' dynamic
+/// background is `brightness()` on the canvas only, never a veil on the type.
+pub fn set_brightness(brightness: f32) {
+    META.with(|m| m.borrow_mut().brightness = brightness);
+}
 
 /// The `egui_glow` callback body: init once, ingest this frame's inputs,
 /// render. Draws nothing until a cover exists, so the base gradient
@@ -473,9 +484,9 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
     }
 
     // Inputs first: never hold a thread-local borrow across GL work.
-    let (cover, advance, target) = META.with(|m| {
+    let (cover, advance, target, brightness) = META.with(|m| {
         let mut m = m.borrow_mut();
-        (m.pixels.take(), m.advance, m.speed.target)
+        (m.pixels.take(), m.advance, m.speed.target, m.brightness)
     });
 
     GFX.with(|slot| {
@@ -493,7 +504,7 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
             return;
         }
         // SAFETY: same context; egui restores its own state after us.
-        unsafe { g.render(gl, &info, advance, target) };
+        unsafe { g.render(gl, &info, advance, target, brightness) };
     });
 
     // Any GL error means the port is broken on this driver — park on the
@@ -691,6 +702,7 @@ unsafe fn init(gl: &glow::Context) -> Result<Gfx, String> {
             saturation: uni(gl, out, "u_saturation")?,
             dithering: uni(gl, out, "u_dithering")?,
             scale: uni(gl, out, "u_scale")?,
+            brightness: uni(gl, out, "u_brightness")?,
             resolution: uni(gl, out, "u_resolution")?,
             prog: out,
         },
@@ -874,6 +886,7 @@ impl Gfx {
         info: &PaintCallbackInfo,
         advance: bool,
         target: f32,
+        brightness: f32,
     ) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -936,6 +949,7 @@ impl Gfx {
             vp.width_px as f32,
             vp.height_px as f32,
         );
+        gl.uniform_1_f32(Some(&self.progs.out.brightness), brightness);
         gl.draw_arrays(glow::TRIANGLES, 0, 6);
 
         gl.bind_texture(glow::TEXTURE_2D, None);
