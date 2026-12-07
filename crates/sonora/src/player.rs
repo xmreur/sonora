@@ -579,7 +579,9 @@ pub struct PlayerUi {
     /// Last queue snapshot written to the session store.
     last_persist: Instant,
     discord_at: Option<Instant>,
-    discord_key: Option<(String, bool)>,
+    /// `(track id, playing, cover present)` so a cover that arrives after
+    /// the first push is sent on the next poll, not the 15s refresh.
+    discord_key: Option<(String, bool, bool)>,
     pub volume_applied: f32,
     /// Volume to restore after a mute (`M`).
     pub(crate) mute_restore: Option<f32>,
@@ -2148,7 +2150,23 @@ impl SonoraApp {
             return;
         };
         let playing = r.playing;
-        let key = (r.track_id.clone().unwrap_or_default(), playing);
+        let track_id = r.track_id.clone().unwrap_or_default();
+        let title = r.title.clone().unwrap_or_default();
+        let artist = r.artist.clone().unwrap_or_default();
+        let album = r.album.clone().unwrap_or_default();
+        let report_art = r.art_url.clone();
+        let position_ms = r.position_ms;
+        let duration_ms = r.duration_ms;
+        // Catalog template (what the bar paints) first; the engine URL
+        // covers a track whose template never landed in the UI map.
+        // Local files stay on the Sonora asset — Discord cannot fetch them.
+        let art_url = self
+            .current_art()
+            .filter(|u| !crate::artwork::is_local_art(u))
+            .and_then(|t| crate::artwork::art_url(&t, 512))
+            .or_else(|| report_art.and_then(|u| crate::artwork::art_url(&u, 512)))
+            .unwrap_or_default();
+        let key = (track_id, playing, !art_url.is_empty());
         if !force && self.player.discord_key.as_ref() == Some(&key) {
             if let Some(at) = self.player.discord_at {
                 if at.elapsed() < DISCORD_REFRESH || !playing {
@@ -2161,12 +2179,13 @@ impl SonoraApp {
         self.player.discord_key = Some(key);
         self.player.discord_at = Some(Instant::now());
         let payload = shell::discord::PresencePayload {
-            title: r.title.clone().unwrap_or_default(),
-            artist: r.artist.clone().unwrap_or_default(),
-            album: r.album.clone().unwrap_or_default(),
+            title,
+            artist,
+            album,
             playing,
-            position_ms: r.position_ms,
-            duration_ms: r.duration_ms,
+            position_ms,
+            duration_ms,
+            art_url,
         };
         let state = self.backend.state.clone();
         self.backend.fire(ctx, "discord presence", async move {
