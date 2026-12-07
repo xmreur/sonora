@@ -9,8 +9,9 @@
 //! Setup for users: none — the toggle just works out of the box via the
 //! built-in application ID below. (Maintainers: that ID belongs to the
 //! Sonora app at https://discord.com/developers; its `sonora` image asset,
-//! plus optional `play` / `pause` icons, is what everyone sees. A custom ID
-//! can still be pasted into Settings → Discord to use a personal app.)
+//! plus optional `play` / `pause` icons, is the fallback when a track has
+//! no cover Discord can fetch. A custom ID can still be pasted into
+//! Settings → Discord to use a personal app.)
 
 /// Discord application ID shipped with the app so presence works without
 /// per-user setup. An empty custom ID falls back to this.
@@ -38,6 +39,28 @@ pub struct PresencePayload {
     pub position_ms: u64,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Concrete cover URL. Empty, local, or unusable → the `sonora` asset.
+    #[serde(default)]
+    pub art_url: String,
+}
+
+/// Discord's external-asset proxy accepts an https URL up to this long.
+/// RPC proxies it; a longer or non-https value is not a fetchable cover.
+const ART_URL_MAX: usize = 256;
+
+/// Large-image key: the cover when Discord can proxy it, else `sonora`.
+pub fn large_image(art_url: &str) -> &str {
+    let url = art_url.trim();
+    let fetchable = url.len() <= ART_URL_MAX
+        && url.starts_with("https://")
+        && url
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'{' && b != b'}');
+    if fetchable {
+        url
+    } else {
+        "sonora"
+    }
 }
 
 /// Unix start so Discord counts listened time (`now - position`).
@@ -128,31 +151,50 @@ impl DiscordManager {
             }
             inner.client = Some(client);
         }
-        let timestamps = Timestamps::new().start(presence_start(payload.position_ms, unix_now()));
-        let activity = Activity::new()
+        let now = unix_now();
+        let image = large_image(&payload.art_url);
+        let Some(client) = inner.client.as_mut() else {
+            return;
+        };
+        if client
+            .set_activity(Self::activity(payload, image, now))
+            .is_ok()
+        {
+            return;
+        }
+        // A rejected cover must not drop the status; the logo still works.
+        if image != "sonora"
+            && client
+                .set_activity(Self::activity(payload, "sonora", now))
+                .is_ok()
+        {
+            return;
+        }
+        Self::disconnect_locked(&mut inner);
+    }
+
+    fn activity<'a>(payload: &'a PresencePayload, image: &'a str, now: i64) -> Activity<'a> {
+        let artist = if payload.artist.trim().is_empty() {
+            "Sonora"
+        } else {
+            payload.artist.trim()
+        };
+        let album = if payload.album.trim().is_empty() {
+            "Sonora"
+        } else {
+            payload.album.trim()
+        };
+        Activity::new()
             .details(payload.title.trim())
-            .state(if payload.artist.trim().is_empty() {
-                "Sonora".to_string()
-            } else {
-                payload.artist.trim().to_string()
-            })
+            .state(artist)
             .assets(
                 Assets::new()
-                    .large_image("sonora")
-                    .large_text(if payload.album.trim().is_empty() {
-                        "Sonora".to_string()
-                    } else {
-                        payload.album.trim().to_string()
-                    })
+                    .large_image(image)
+                    .large_text(album)
                     .small_image("play")
                     .small_text("Playing"),
             )
-            .timestamps(timestamps);
-        if let Some(client) = inner.client.as_mut() {
-            if client.set_activity(activity).is_err() {
-                Self::disconnect_locked(&mut inner);
-            }
-        }
+            .timestamps(Timestamps::new().start(presence_start(payload.position_ms, now)))
     }
 
     fn clear_locked(inner: &mut Inner) {
@@ -197,6 +239,26 @@ mod tests {
         });
         m.clear();
         // No app id / not enabled and Discord absent: must not panic or block.
+    }
+
+    #[test]
+    fn cover_https_is_used_otherwise_logo() {
+        let cover = "https://is1-ssl.mzstatic.com/image/thumb/a/512x512bb.jpg";
+        assert_eq!(large_image(cover), cover);
+        assert_eq!(
+            large_image("  https://cdn.example/a.jpg "),
+            "https://cdn.example/a.jpg"
+        );
+        assert_eq!(large_image(""), "sonora");
+        assert_eq!(large_image("/home/x/cover.jpg"), "sonora");
+        assert_eq!(large_image("http://cdn.example/a.jpg"), "sonora");
+        assert_eq!(large_image("https://x/{w}x{h}bb.jpg"), "sonora");
+        let long = format!("https://x/{}", "a".repeat(250));
+        assert!(long.len() > ART_URL_MAX);
+        assert_eq!(large_image(&long), "sonora");
+        let ok = format!("https://x/{}", "a".repeat(ART_URL_MAX - "https://x/".len()));
+        assert_eq!(ok.len(), ART_URL_MAX);
+        assert_eq!(large_image(&ok), ok);
     }
 
     #[test]
