@@ -20,7 +20,8 @@ use crate::store;
 
 /// Status poll cadence (matches the backend's 250ms publish loop).
 const POLL: Duration = Duration::from_millis(250);
-/// Discord progress refresh while playing.
+/// Re-check a presence Discord already has. A matching clock is not
+/// rewritten; this only retries a socket that died.
 const DISCORD_REFRESH: Duration = Duration::from_secs(15);
 /// How many upcoming entries follow a play/jump in the backend queue
 /// (old `MIRROR_AHEAD`): OS media-key next steps inside this window.
@@ -579,9 +580,11 @@ pub struct PlayerUi {
     /// Last queue snapshot written to the session store.
     last_persist: Instant,
     discord_at: Option<Instant>,
-    /// `(track id, playing, cover present)` so a cover that arrives after
-    /// the first push is sent on the next poll, not the 15s refresh.
-    discord_key: Option<(String, bool, bool)>,
+    /// Position baked into the Discord timestamp. Compared with elapsed
+    /// time so a seek resends and a healthy clock does not.
+    discord_pos: Option<u64>,
+    /// `(track id, title, playing, cover present)`.
+    discord_key: Option<(String, String, bool, bool)>,
     pub volume_applied: f32,
     /// Volume to restore after a mute (`M`).
     pub(crate) mute_restore: Option<f32>,
@@ -632,6 +635,7 @@ impl Default for PlayerUi {
             last_radio_error: String::new(),
             last_persist: Instant::now(),
             discord_at: None,
+            discord_pos: None,
             discord_key: None,
             volume_applied: f32::NAN,
             mute_restore: None,
@@ -840,8 +844,9 @@ impl SonoraApp {
         // Push settings-derived integrations on change (+ once at boot).
         self.apply_integrations(ctx);
 
-        // Throttled Discord progress refresh while playing.
-        self.maybe_push_discord(ctx, false);
+        // Discord: track, play, cover, and seek. A matching clock is not
+        // rewritten — resending the timestamp is what made it jump.
+        self.maybe_push_discord(ctx);
 
         // The interpolated position (bar readout + karaoke fill)
         // advances every frame while playing — repaint continuously
@@ -1006,9 +1011,6 @@ impl SonoraApp {
         }
 
         let playing_flipped = self.player.was_playing != Some(report.playing);
-        if track_changed || playing_flipped {
-            self.maybe_push_discord(ctx, true);
-        }
 
         // High-water mark while audibly playing the current track (feeds
         // the dead-end collapse detector below; reports for anything else
@@ -1654,7 +1656,7 @@ impl SonoraApp {
     /// track. `last_reported` stays untouched on purpose: the first real
     /// report for the new track must be adopted, not mistaken for a
     /// duplicate (old "do NOT pre-seed lastReportedTrackId").
-    fn begin_load(&mut self, i: usize) {
+    fn begin_load(&mut self, ctx: &egui::Context, i: usize) {
         let Some(entry) = self.player.queue.get(i) else {
             return;
         };
@@ -1672,6 +1674,9 @@ impl SonoraApp {
             duration_ms: dur,
             ..PlayerReport::default()
         });
+        // The bar already shows this track. Push now so Discord drops the
+        // previous song during the load instead of on the next poll.
+        self.maybe_push_discord(ctx);
     }
 
     /// Play `entries` from `start`, replacing the queue on both sides.
@@ -1709,7 +1714,7 @@ impl SonoraApp {
         self.player.restored = None;
         self.player.origin = QueueOrigin::from_entries(&self.player.queue);
         self.player.radio_fill_count = 0;
-        self.begin_load(start);
+        self.begin_load(ctx, start);
         let items: Vec<QueueItem> = self.player.queue.iter().map(|e| e.item.clone()).collect();
         let state = self.backend.state.clone();
         let rx = self.backend.call(ctx, async move {
@@ -1798,7 +1803,7 @@ impl SonoraApp {
         self.player.ended_handled = None;
         self.player.user_paused = false;
         self.player.restored = None;
-        self.begin_load(i);
+        self.begin_load(ctx, i);
         let ahead: Vec<QueueItem> = self
             .player
             .queue
@@ -1924,6 +1929,7 @@ impl SonoraApp {
         // the readout stops with it instead of counting into an empty
         // queue.
         self.player.report = None;
+        self.maybe_push_discord(ctx);
         self.player.last_track_id = None;
         self.player.awaiting = None;
         self.player.last_playing_pos = 0;
@@ -2133,15 +2139,23 @@ impl SonoraApp {
     }
 
     /// Push playback snapshots to Discord (backend no-ops unless enabled
-    /// with an app id): on track/play flips, and at most every 15s while
-    /// playing to keep the progress timestamps fresh.
-    fn maybe_push_discord(&mut self, ctx: &egui::Context, force: bool) {
+    /// with an app id). Track, title, play/pause, and cover changes send
+    /// immediately. While the same song plays, Discord counts on its own;
+    /// we resend only when the playhead disagrees (seek, loop) or the 15s
+    /// probe is due so a dead socket can reconnect.
+    fn maybe_push_discord(&mut self, ctx: &egui::Context) {
         if !self.settings.discord {
+            // Drop the key so turning the toggle back on resends. The
+            // worker clears the status from the enabled=false command.
+            self.player.discord_key = None;
+            self.player.discord_pos = None;
+            self.player.discord_at = None;
             return;
         }
         let Some(r) = &self.player.report else {
-            if self.player.discord_key.is_some() {
-                self.player.discord_key = None;
+            if self.player.discord_key.take().is_some() {
+                self.player.discord_pos = None;
+                self.player.discord_at = None;
                 let state = self.backend.state.clone();
                 self.backend.fire(ctx, "discord clear", async move {
                     shell::commands::clear_discord_presence(&state)
@@ -2151,11 +2165,22 @@ impl SonoraApp {
         };
         let playing = r.playing;
         let track_id = r.track_id.clone().unwrap_or_default();
-        let title = r.title.clone().unwrap_or_default();
-        let artist = r.artist.clone().unwrap_or_default();
-        let album = r.album.clone().unwrap_or_default();
+        let (title, artist, mut album) = self.now_meta();
+        if album.is_empty() {
+            album = self
+                .current_entry()
+                .and_then(|e| e.album.clone())
+                .unwrap_or_default();
+        }
         let report_art = r.art_url.clone();
-        let position_ms = r.position_ms;
+        // The bar clock, not the last poll. A poll lags the audio, and
+        // baking that lag into Discord's timestamp made the status run slow
+        // until the next rewrite jumped it.
+        let position_ms = if playing {
+            self.player.clock.est()
+        } else {
+            r.position_ms
+        };
         let duration_ms = r.duration_ms;
         // Catalog template (what the bar paints) first; the engine URL
         // covers a track whose template never landed in the UI map.
@@ -2166,17 +2191,25 @@ impl SonoraApp {
             .and_then(|t| crate::artwork::art_url(&t, 512))
             .or_else(|| report_art.and_then(|u| crate::artwork::art_url(&u, 512)))
             .unwrap_or_default();
-        let key = (track_id, playing, !art_url.is_empty());
-        if !force && self.player.discord_key.as_ref() == Some(&key) {
-            if let Some(at) = self.player.discord_at {
-                if at.elapsed() < DISCORD_REFRESH || !playing {
-                    return;
+        let key = (track_id, title.clone(), playing, !art_url.is_empty());
+        if self.player.discord_key.as_ref() == Some(&key) {
+            if !playing {
+                return;
+            }
+            let due = match (self.player.discord_at, self.player.discord_pos) {
+                (Some(at), Some(sent)) => {
+                    let elapsed = at.elapsed().as_millis() as u64;
+                    !shell::discord::clock_matches(sent, elapsed, position_ms)
+                        || at.elapsed() >= DISCORD_REFRESH
                 }
-            } else {
+                _ => true,
+            };
+            if !due {
                 return;
             }
         }
         self.player.discord_key = Some(key);
+        self.player.discord_pos = Some(position_ms);
         self.player.discord_at = Some(Instant::now());
         let payload = shell::discord::PresencePayload {
             title,
