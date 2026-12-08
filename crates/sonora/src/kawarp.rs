@@ -40,14 +40,15 @@ const BLUR_SIZE: i32 = 128;
 const BLUR_PASSES: i32 = 8;
 /// Cover crossfade length, wall-clock — the old `transitionDuration`.
 const TRANSITION: Duration = Duration::from_millis(1000);
-/// UI-side speed ease cadence: one step per backend status poll (the old
-/// `updateDynamicSpeed` ran on the 250 ms status poll, not per frame).
-const SPEED_TICK: Duration = Duration::from_millis(250);
-
 // Instance options, from the old `new Kawarp(canvas, {...})` in
 // `applyDynamicBg`.
 const OPT_WARP_INTENSITY: f32 = 1.0;
-const OPT_ANIMATION_SPEED: f32 = 0.4;
+/// The original warp speed (`animationSpeed: 0.4`). The slider resets to this.
+/// Song-follow does not use it.
+pub const DEFAULT_SPEED: f32 = 0.4;
+/// Upper end of the settings slider.
+pub const MAX_SPEED: f32 = 2.0;
+const OPT_ANIMATION_SPEED: f32 = DEFAULT_SPEED;
 const OPT_SATURATION: f32 = 1.5;
 const OPT_DITHERING: f32 = 0.008;
 const OPT_SCALE: f32 = 1.0;
@@ -223,21 +224,20 @@ struct Cover {
 
 /// The energy → animation-speed machine: the old `updateDynamicSpeed`
 /// plus the `dynBg*` globals, isolated so it can be unit-tested without
-/// a GL context. One `step` per status poll (250 ms), NOT per frame —
-/// the pulse decay is tuned to that cadence.
+/// a GL context. Song-follow copies the current loudness straight into
+/// the target. A fixed speed does the same with the slider.
 #[derive(Debug)]
 struct Speed {
-    /// Old `dynBgSpeed`: eased toward the energy target at 0.25/step.
+    /// Speed last handed to the engine.
     ui: f32,
-    /// Old `dynBgAppliedSpeed`: what was last pushed to the engine
-    /// (`-1` forces the first push).
+    /// Previous pushed speed (`-1` until the first step).
     applied: f32,
-    /// Old kawarp `_targetAnimationSpeed`: the engine eases at 0.05/frame.
+    /// What the warp should be running at this frame.
     target: f32,
-    /// Old `dynBgPulse`: onset punch that decays 0.7/step.
-    pulse: f32,
-    /// Old `dynBgLastEnergy`: onset detection baseline.
-    last_energy: f32,
+    /// Settings slider. Used only while song-follow is off.
+    base: f32,
+    /// When false, `base` is the speed and energy is ignored.
+    follow: bool,
 }
 
 impl Speed {
@@ -247,17 +247,36 @@ impl Speed {
             ui: OPT_ANIMATION_SPEED,
             applied: -1.0,
             target: OPT_ANIMATION_SPEED,
-            pulse: 0.0,
-            last_energy: 0.0,
+            base: DEFAULT_SPEED,
+            follow: true,
         }
     }
 
-    /// New cover: drop the previous track's transient (no onset spike
-    /// from stale energy); the base speed carries over for a smooth
-    /// crossfade — the old `applyDynamicBg` reset.
+    /// Live RMS (~0.03 quiet, ~0.4 slammed) onto warp speed. Quiet nearly
+    /// holds still; a loud moment runs at the slider's maximum. No memory
+    /// of earlier bars — the next sample replaces this one.
+    fn speed_from_energy(energy: f32) -> f32 {
+        const QUIET: f32 = 0.02;
+        const LOUD: f32 = 0.22;
+        const SLOW: f32 = 0.12;
+        let t = ((energy.max(0.0) - QUIET) / (LOUD - QUIET)).clamp(0.0, 1.0);
+        SLOW + t * (MAX_SPEED - SLOW)
+    }
+
+    /// Slider and song-follow, clamped. A bad settings value falls back
+    /// to the default speed instead of freezing or running away.
+    fn set_prefs(&mut self, speed: f32, follow: bool) {
+        self.base = if speed.is_finite() {
+            speed.clamp(0.0, MAX_SPEED)
+        } else {
+            DEFAULT_SPEED
+        };
+        self.follow = follow;
+    }
+
+    /// New cover: the next sample owns the speed. Mark the previous
+    /// push stale so that sample is applied (old `applyDynamicBg` reset).
     fn on_cover(&mut self) {
-        self.pulse = 0.0;
-        self.last_energy = 0.0;
         self.applied = -1.0;
     }
 
@@ -266,18 +285,17 @@ impl Speed {
         *self = Self::new();
     }
 
-    /// One status-poll step (old `updateDynamicSpeed`).
+    /// One frame. Fixed speed is the slider. Song-follow is the loudness
+    /// of this sample, replacing whatever the last sample set.
     fn step(&mut self, energy: f32) {
-        let e = energy.max(0.0);
-        let onset = (e - self.last_energy).max(0.0);
-        self.last_energy = e;
-        self.pulse = (self.pulse * 0.7 + if onset > 0.05 { 0.45 } else { 0.0 }).min(0.7);
-        let target = (0.2 + e * 1.2 + self.pulse).clamp(0.15, 1.4);
-        self.ui += (target - self.ui) * 0.25;
-        if (self.ui - self.applied).abs() > 0.03 {
-            self.applied = self.ui;
-            self.target = self.ui;
-        }
+        let speed = if self.follow {
+            Self::speed_from_energy(energy)
+        } else {
+            self.base
+        };
+        self.ui = speed;
+        self.applied = speed;
+        self.target = speed;
     }
 }
 
@@ -291,7 +309,6 @@ struct Meta {
     /// Whether time advances this frame (old `dynamicRenderWanted`:
     /// playing or still loading — paused freezes the last frame).
     advance: bool,
-    last_tick: Instant,
     speed: Speed,
     /// CSS `brightness()` on the warp. 1 leaves the cover alone.
     brightness: f32,
@@ -303,7 +320,6 @@ impl Meta {
             key: String::new(),
             pixels: None,
             advance: false,
-            last_tick: Instant::now(),
             speed: Speed::new(),
             brightness: 1.0,
         }
@@ -418,16 +434,23 @@ pub fn reset() {
 /// * `key` — current artwork template (a change drops stale transients);
 /// * `pixels` — freshly decoded cover (one delivery per track, from
 ///   [`crate::artwork::Covers::dyn_pixels`]), swizzled to RGBA here;
-/// * `energy` — `PlayerReport.energy` 0..1 (drives the speed machine);
-/// * `advance` — playing or loading: paused freezes the warped time.
-pub fn update(key: &str, pixels: Option<egui::ColorImage>, energy: f32, advance: bool) {
+/// * `energy` — `PlayerReport.energy` 0..1 (song loudness);
+/// * `advance` — playing or loading: paused freezes the warped time;
+/// * `speed` / `follow` — the settings slider and song-follow switch.
+pub fn update(
+    key: &str,
+    pixels: Option<egui::ColorImage>,
+    energy: f32,
+    advance: bool,
+    speed: f32,
+    follow: bool,
+) {
     META.with(|m| {
         let mut m = m.borrow_mut();
         if m.key != key {
             m.key = key.to_owned();
             m.speed.on_cover();
             m.pixels = None;
-            m.last_tick = Instant::now();
         }
         if let Some(image) = pixels {
             let [w, h] = image.size;
@@ -443,10 +466,8 @@ pub fn update(key: &str, pixels: Option<egui::ColorImage>, energy: f32, advance:
             });
         }
         m.advance = advance;
-        if m.last_tick.elapsed() >= SPEED_TICK {
-            m.last_tick = Instant::now();
-            m.speed.step(energy);
-        }
+        m.speed.set_prefs(speed, follow);
+        m.speed.step(energy);
     });
 }
 /// Artwork-layer brightness for the next paint. Spicy Lyrics' dynamic
@@ -484,9 +505,15 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
     }
 
     // Inputs first: never hold a thread-local borrow across GL work.
-    let (cover, advance, target, brightness) = META.with(|m| {
+    let (cover, advance, target, follow, brightness) = META.with(|m| {
         let mut m = m.borrow_mut();
-        (m.pixels.take(), m.advance, m.speed.target, m.brightness)
+        (
+            m.pixels.take(),
+            m.advance,
+            m.speed.target,
+            m.speed.follow,
+            m.brightness,
+        )
     });
 
     GFX.with(|slot| {
@@ -504,7 +531,7 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
             return;
         }
         // SAFETY: same context; egui restores its own state after us.
-        unsafe { g.render(gl, &info, advance, target, brightness) };
+        unsafe { g.render(gl, &info, advance, target, follow, brightness) };
     });
 
     // Any GL error means the port is broken on this driver — park on the
@@ -886,15 +913,20 @@ impl Gfx {
         info: &PaintCallbackInfo,
         advance: bool,
         target: f32,
+        follow: bool,
         brightness: f32,
     ) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
-        // Old renderLoop: ease the actual speed toward the pushed target
-        // at 0.05/frame, accumulate warped time. Paused keeps `accum`
-        // frozen (and `last_frame` current, so resume has no jump).
-        self.engine_speed += (target - self.engine_speed) * 0.05;
+        // A fixed slider eases in. Song-follow is the current loudness,
+        // so the warp takes that speed on this frame. Paused keeps
+        // `accum` frozen (`last_frame` stays current, so resume has no jump).
+        if follow {
+            self.engine_speed = target;
+        } else {
+            self.engine_speed += (target - self.engine_speed) * 0.05;
+        }
         if advance {
             self.accum += dt.min(0.1) * self.engine_speed;
         }
@@ -962,76 +994,72 @@ impl Gfx {
 mod tests {
     use super::*;
 
-    /// Fresh state matches the old globals: 0.4 speed, unapplied (-1 so
-    /// the first step pushes), no pulse.
+    /// Fresh state is the original 0.4 speed, not yet pushed.
     #[test]
     fn speed_starts_at_defaults() {
         let s = Speed::new();
         assert_eq!(s.ui, OPT_ANIMATION_SPEED);
         assert_eq!(s.applied, -1.0);
         assert_eq!(s.target, OPT_ANIMATION_SPEED);
-        assert_eq!(s.pulse, 0.0);
-        assert_eq!(s.last_energy, 0.0);
+        assert_eq!(s.base, DEFAULT_SPEED);
+        assert!(s.follow);
     }
 
-    /// Silence eases the UI-side speed toward 0.2 (the energy base) and
-    /// pushes it to the engine only when it moved more than 0.03 from
-    /// the last pushed value.
+    /// The current sample is the speed. A quiet moment after a drop does
+    /// not keep the drop's speed.
     #[test]
-    fn speed_eases_and_pushes_on_change() {
+    fn follow_tracks_the_current_energy() {
         let mut s = Speed::new();
-        s.step(0.0); // no onset → target 0.2, ui eases 0.4 → 0.35, pushes
-        assert_eq!(s.applied, 0.35);
-        assert_eq!(s.target, 0.35);
-        let first = s.target;
-        for _ in 0..20 {
-            s.step(0.0);
-        }
-        // Kept easing toward 0.2; the last push happened while the gap
-        // to the applied value was still above the 0.03 gate.
-        assert!((s.ui - 0.2).abs() < 1e-3);
-        assert!(s.target >= 0.2 && s.target < 0.25);
-        assert!(s.target < first);
-        assert_eq!(s.applied, s.target);
+        s.step(0.0);
+        assert_eq!(s.target, Speed::speed_from_energy(0.0));
+        assert!((s.target - 0.12).abs() < 1e-5, "silence {}", s.target);
+        s.step(0.4);
+        assert_eq!(s.target, MAX_SPEED);
+        s.step(0.0);
+        assert_eq!(s.target, Speed::speed_from_energy(0.0));
+        s.step(-1.0);
+        assert_eq!(s.target, Speed::speed_from_energy(0.0));
     }
 
-    /// An onset above 0.05 punches the pulse up by 0.45 (capped 0.7) and
-    /// the eased target follows `clamp(0.2 + e*1.2 + pulse, 0.15, 1.4)`.
-    #[test]
-    fn speed_onset_punches() {
-        let mut s = Speed::new();
-        s.step(0.8); // onset 0.8 > 0.05 → pulse 0.45, energy target 1.61 → 1.4
-        assert!((s.pulse - 0.45).abs() < 1e-6);
-        // One step eases the UI value 0.4 → 0.4 + (1.4 - 0.4) * 0.25.
-        assert!((s.ui - 0.65).abs() < 1e-6);
-        assert_eq!(s.target, s.ui); // pushed on first step (applied was -1)
-                                    // No new onset → the pulse decays 0.7 per step.
-        s.step(0.8);
-        assert!((s.pulse - 0.45 * 0.7).abs() < 1e-6);
-        // Negative energy (bad report) clamps to zero, never onset.
-        let mut s2 = Speed::new();
-        s2.step(-1.0);
-        assert_eq!(s2.last_energy, 0.0);
-        assert_eq!(s2.pulse, 0.0);
-    }
-
-    /// A new cover drops the transient but keeps the base speed; stop()
-    /// restores every default (old `stopDynamicBg`).
+    /// A new cover keeps the last speed until the next sample; stop()
+    /// restores the defaults.
     #[test]
     fn speed_cover_change_and_stop_resets() {
         let mut s = Speed::new();
-        s.step(0.9);
-        assert!(s.pulse > 0.0);
+        s.step(0.4);
+        assert_eq!(s.target, MAX_SPEED);
         s.on_cover();
-        assert_eq!(s.pulse, 0.0);
-        assert_eq!(s.last_energy, 0.0);
         assert_eq!(s.applied, -1.0);
-        // The eased base speed carries over for a smooth crossfade.
-        assert_ne!(s.ui, OPT_ANIMATION_SPEED);
+        assert_eq!(s.target, MAX_SPEED);
         s.stop();
         assert_eq!(s.ui, OPT_ANIMATION_SPEED);
         assert_eq!(s.applied, -1.0);
         assert_eq!(s.target, OPT_ANIMATION_SPEED);
+        assert!(s.follow);
+    }
+
+    /// The slider is the speed, and a loud frame does not change it.
+    #[test]
+    fn fixed_speed_ignores_energy() {
+        let mut s = Speed::new();
+        s.set_prefs(0.8, false);
+        s.step(0.9);
+        assert_eq!(s.target, 0.8);
+        assert_eq!(s.ui, 0.8);
+        s.set_prefs(f32::NAN, false);
+        assert_eq!(s.base, DEFAULT_SPEED);
+        s.set_prefs(9.0, false);
+        assert_eq!(s.base, MAX_SPEED);
+    }
+
+    /// Song-follow does not read the slider.
+    #[test]
+    fn follow_ignores_the_slider() {
+        let mut s = Speed::new();
+        s.set_prefs(0.8, true);
+        s.step(0.4);
+        assert_eq!(s.target, MAX_SPEED);
+        assert_eq!(s.base, 0.8);
     }
 
     /// Every shader source declares a modern interface fragment output

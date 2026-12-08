@@ -542,6 +542,21 @@ impl ProgState {
         }
     }
 
+    /// Loudness at `position_ms`, from the samples around the playhead.
+    /// The retained chunklet is still in memory while it plays; a released
+    /// one falls back to that chunk's average.
+    fn instant_energy(&self, position_ms: u64) -> f32 {
+        let Some((idx, off_ms)) = self.locate(position_ms) else {
+            return 0.0;
+        };
+        if idx >= self.dropped {
+            if let Some(chunk) = self.chunks.get(idx - self.dropped) {
+                return rms_at(&chunk.pcm, chunk.channels, chunk.rate, off_ms);
+            }
+        }
+        self.energies.get(idx).copied().unwrap_or(0.0)
+    }
+
     /// `(chunk, offset)` for an absolute timestamp. `None` when `ms` is
     /// outside the decoded window (before `origin_ms`, or past the span).
     fn locate(&self, ms: u64) -> Option<(usize, u64)> {
@@ -647,6 +662,24 @@ pub fn rms_i16(pcm: &[i16]) -> f32 {
         })
         .sum();
     (sum / pcm.len() as f64).sqrt() as f32
+}
+
+/// Half-width of the live loudness window. A chunklet is ~9s, so the
+/// chunk RMS hides a drop inside it; this is the moment at the playhead.
+const ENERGY_HALF_MS: u64 = 60;
+
+/// RMS of the ~120ms around `center_ms` inside one buffer.
+fn rms_at(pcm: &[i16], channels: u16, rate: u32, center_ms: u64) -> f32 {
+    let ch = channels.max(1) as usize;
+    let rate = rate.max(1) as usize;
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let center = (center_ms as usize).saturating_mul(rate) / 1000 * ch;
+    let half = rate * ch * ENERGY_HALF_MS as usize / 1000;
+    let start = center.saturating_sub(half).min(pcm.len());
+    let end = center.saturating_add(half).min(pcm.len()).max(start);
+    rms_i16(pcm.get(start..end).unwrap_or(&[]))
 }
 
 /// How long after queueing a single-source window to trust `get_pos`.
@@ -1001,8 +1034,8 @@ impl rodio::Source for FilePcm {
     }
 }
 
-/// RMS of a ±0.75s window around `pos_ms`, read from `path` and reused
-/// until playback leaves the cached span.
+/// RMS of ~120ms around `pos_ms`. The cached span is that same sliver, so
+/// the next poll past it reads the current moment instead of a long average.
 fn file_energy(
     path: &std::path::Path,
     rate: u32,
@@ -1016,7 +1049,7 @@ fn file_energy(
     if energy_fresh(cache, center, rate) {
         return rms_i16(&cache.pcm);
     }
-    let half = rate * 3 / 4;
+    let half = rate / 16;
     let start = center.saturating_sub(half);
     let frames = half * 2;
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -1682,7 +1715,6 @@ impl NativeEngine {
                     };
                 }
                 let idx = p.live_index(remaining);
-                let energy = p.energies.get(idx).copied().unwrap_or(0.0);
                 let chunk_dur = p.cum_ms.get(idx).copied().unwrap_or(0) - p.prefix_ms(idx);
                 // Landing spot just after seek/play: report it exactly for
                 // 200ms (the mixer needs a tick to switch sources, so the
@@ -1690,12 +1722,13 @@ impl NativeEngine {
                 if let Some((si, so, at)) = p.seek_pos {
                     if si == idx && at.elapsed() < Duration::from_millis(200) {
                         let playing = audible(stream_dead, paused, empty, !p.done);
+                        let position_ms = p.prefix_ms(idx) + so;
                         return NativeStatus {
                             playing,
                             track_id: Some(p.id.clone()),
-                            position_ms: p.prefix_ms(idx) + so,
+                            position_ms,
                             duration_ms: p.report_duration(),
-                            energy,
+                            energy: p.instant_energy(position_ms),
                         };
                     }
                 }
@@ -1708,12 +1741,13 @@ impl NativeEngine {
                 // ahead of the clock); normal readings pass through untouched.
                 let raw = raw.min(chunk_dur.saturating_sub(off));
                 let playing = audible(stream_dead, paused, empty, !p.done);
+                let position_ms = p.prefix_ms(idx) + off + raw;
                 NativeStatus {
                     playing,
                     track_id: Some(p.id.clone()),
-                    position_ms: p.prefix_ms(idx) + off + raw,
+                    position_ms,
                     duration_ms: p.report_duration(),
-                    energy,
+                    energy: p.instant_energy(position_ms),
                 }
             }
             None => NativeStatus::default(),
@@ -1925,6 +1959,21 @@ mod tests {
         };
         assert!(window_energy(&decoded, 1500) > 0.2);
         assert_eq!(window_energy(&decoded, 100), 0.0);
+        // A short window hears the burst. The whole buffer does not.
+        let rate = 8_000u32;
+        let mut live = vec![0i16; rate as usize * 2];
+        let burst = rate as usize / 2;
+        for s in &mut live[burst..burst + rate as usize / 10] {
+            *s = 32767;
+        }
+        let quiet = rms_at(&live, 1, rate, 100);
+        let loud = rms_at(&live, 1, rate, 550);
+        assert!(quiet < 0.05, "quiet moment {quiet}");
+        assert!(loud > 0.5, "drop {loud}");
+        assert!(
+            rms_i16(&live) < loud * 0.5,
+            "the whole buffer must not stand in for the drop"
+        );
         assert_eq!(
             window_energy(
                 &Decoded {
