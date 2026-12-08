@@ -139,6 +139,14 @@ fn default_tray_icon() -> bool {
     true
 }
 
+fn default_kawarp_speed() -> f32 {
+    crate::kawarp::DEFAULT_SPEED
+}
+
+fn default_kawarp_follow() -> bool {
+    true
+}
+
 /// One rebindable shortcut. `keys` holds `egui::Key::name()` strings, so an
 /// unknown name in an old settings file simply never matches. Multiple keys
 /// are defaults only; capturing a new shortcut replaces them with one.
@@ -360,6 +368,14 @@ pub struct Settings {
     pub im_cover: ImCover,
     pub im_blur: f32,
     pub im_dim: f32,
+    /// Immersive-background warp speed. Missing from older settings files,
+    /// so it stays at the original 0.4.
+    #[serde(default = "default_kawarp_speed")]
+    pub kawarp_speed: f32,
+    /// Speed the warp up and down with the song's loudness. Missing from
+    /// older settings files, so the previous energy-driven motion stays on.
+    #[serde(default = "default_kawarp_follow")]
+    pub kawarp_follow_song: bool,
     // Integrations
     pub notifications: bool,
     /// Desktop notification when someone joins or leaves a jam.
@@ -438,6 +454,8 @@ impl Default for Settings {
             im_cover: ImCover::Animated,
             im_blur: 24.0,
             im_dim: 55.0,
+            kawarp_speed: crate::kawarp::DEFAULT_SPEED,
+            kawarp_follow_song: true,
             notifications: false,
             jam_notify_presence: false,
             discord: false,

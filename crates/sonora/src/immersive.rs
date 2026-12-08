@@ -1120,7 +1120,14 @@ impl SonoraApp {
         // the OLD cover drifting so the wall-clock crossfade lands as a
         // morph rather than a cut once the new pixels show up; paused
         // freezes the frame (old `dynamicRenderWanted`).
-        kawarp::update(a, pixels, energy, playing || self.player.play.loading);
+        kawarp::update(
+            a,
+            pixels,
+            energy,
+            playing || self.player.play.loading,
+            self.settings.kawarp_speed,
+            self.settings.kawarp_follow_song,
+        );
         true
     }
 

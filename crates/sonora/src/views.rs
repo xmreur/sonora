@@ -686,16 +686,18 @@ enum SettingsSection {
     Account,
     Library,
     Screen,
+    Motion,
     General,
     Keyboard,
     Connect,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Account,
         Self::Library,
         Self::Screen,
+        Self::Motion,
         Self::General,
         Self::Keyboard,
         Self::Connect,
@@ -706,6 +708,7 @@ impl SettingsSection {
             Self::Account => "Account",
             Self::Library => "Library",
             Self::Screen => "Screen",
+            Self::Motion => "Motion",
             Self::General => "General",
             Self::Keyboard => "Keyboard",
             Self::Connect => "Connect",
@@ -4880,6 +4883,7 @@ impl SonoraApp {
                                         SettingsSection::Account => self.settings_account(ui),
                                         SettingsSection::Library => self.settings_library(ui),
                                         SettingsSection::Screen => self.settings_screen(ui),
+                                        SettingsSection::Motion => self.settings_motion(ui),
                                         SettingsSection::General => self.settings_general(ui),
                                         SettingsSection::Keyboard => self.settings_keys(ui),
                                         SettingsSection::Connect => self.settings_connect(ui),
@@ -5214,6 +5218,49 @@ impl SonoraApp {
                 |ui| settings_slider(ui, "Dim", &mut self.settings.im_dim, 0.0..=90.0),
             );
         });
+    }
+
+    fn settings_motion(&mut self, ui: &mut Ui) {
+        settings_title(ui, "Motion");
+        settings_toggle(
+            ui,
+            &mut self.settings.kawarp_follow_song,
+            "Follow the song",
+            "The immersive background matches how loud the song is right now.",
+        );
+        if !self.settings.kawarp_follow_song {
+            settings_row(ui, |ui| {
+                settings_columns(
+                    ui,
+                    |ui| dim_note(ui, "Steady speed. 0.4 is the original."),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let name = ui.label(RichText::new("Speed").size(14.0).color(c::TEXT));
+                            ui.spacing_mut().slider_width = 110.0;
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.settings.kawarp_speed,
+                                    0.0..=crate::kawarp::MAX_SPEED,
+                                )
+                                .fixed_decimals(1),
+                            )
+                            .labelled_by(name.id);
+                            let at_default =
+                                (self.settings.kawarp_speed - crate::kawarp::DEFAULT_SPEED).abs()
+                                    < 0.001;
+                            if ui
+                                .add_enabled(!at_default, quiet_button("Reset"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Reset to the default speed")
+                                .clicked()
+                            {
+                                self.settings.kawarp_speed = crate::kawarp::DEFAULT_SPEED;
+                            }
+                        });
+                    },
+                );
+            });
+        }
     }
 
     fn settings_general(&mut self, ui: &mut Ui) {
