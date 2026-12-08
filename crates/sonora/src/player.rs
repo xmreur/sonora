@@ -1,6 +1,6 @@
 //! Player status polling, transport actions, the UI-side queue mirror,
 //! and the full play-chain ported from the old web UI: track-end advance,
-//! loop-one replay, dead-id skipping, infinite-queue radio fill with
+//! loop-one replay, loop-queue wrap, dead-id skipping, infinite-queue radio fill with
 //! origin affinity + retry backoff, OS media-key queue jumps, and session
 //! persistence (queue + position, restored paused on next launch).
 //!
@@ -1350,6 +1350,16 @@ impl SonoraApp {
         None
     }
 
+    /// First playable row. Loop-queue wraps onto this.
+    fn first_playable(&self) -> Option<usize> {
+        self.player.queue.iter().position(|e| !self.is_dead(e))
+    }
+
+    /// Last playable row. Previous from the head wraps onto this.
+    fn last_playable(&self) -> Option<usize> {
+        self.player.queue.iter().rposition(|e| !self.is_dead(e))
+    }
+
     /// Batch append/resolve errors name the dead ids inline (old
     /// handleResolveError): gray them and drop them from the mirror.
     fn drop_unresolved(&mut self, text: &str) {
@@ -1379,8 +1389,9 @@ impl SonoraApp {
     }
 
     /// End of the current track (old maybeAutoAdvance tail): loop-one
-    /// replays it, else advance to the next playable entry; when the
-    /// queue runs out, infinite mode fills from radio and retries.
+    /// replays it, else advance to the next playable entry; loop-queue
+    /// wraps to the first playable row; when the queue runs out, infinite
+    /// mode fills from radio and retries.
     fn on_track_end(&mut self, ctx: &egui::Context) {
         // Guests follow the host's track changes. Advancing locally would
         // race the room and play the wrong song.
@@ -1399,6 +1410,13 @@ impl SonoraApp {
         if let Some(nx) = self.next_playable(1) {
             self.jump_to(ctx, nx);
             return;
+        }
+        if self.settings.loop_queue {
+            if let Some(i) = self.first_playable() {
+                self.set_status("Looping the queue");
+                self.jump_to(ctx, i);
+                return;
+            }
         }
         self.maybe_fill_radio(ctx);
         if let Some(nx) = self.next_playable(1) {
@@ -1979,10 +1997,16 @@ impl SonoraApp {
             return;
         }
         // Old transport previous: jump back a playable entry; at the
-        // head, replay the current one.
+        // head, replay the current one. Loop-queue wraps to the tail.
         if let Some(pv) = self.next_playable(-1) {
             self.jump_to(ctx, pv);
             return;
+        }
+        if self.settings.loop_queue {
+            if let Some(i) = self.last_playable() {
+                self.jump_to(ctx, i);
+                return;
+            }
         }
         if let Some(i) = self.player.index {
             self.jump_to(ctx, i);
@@ -2046,9 +2070,9 @@ impl SonoraApp {
         }
         // Single skip path: everything goes through UI queue jumps so
         // progress and queue state can't diverge from the audible track
-        // (old transport next). At the tail, grow the radio queue first;
-        // dead entries are skipped, never played. The dead end stays
-        // put — a replay here would feel like a phantom skip.
+        // (old transport next). Dead entries are skipped, never played.
+        // At the tail, loop-queue wraps; infinite mode grows the radio
+        // queue. With neither on, the dead end stays put.
         if self.player.queue.is_empty() {
             self.set_status("Nothing queued.");
             return;
@@ -2056,6 +2080,15 @@ impl SonoraApp {
         if let Some(nx) = self.next_playable(1) {
             self.jump_to(ctx, nx);
             return;
+        }
+        // Loop the queue: the tail wraps to the first playable row.
+        // A one-song queue restarts it. Off stays put (a replay here
+        // would feel like a phantom skip).
+        if self.settings.loop_queue {
+            if let Some(i) = self.first_playable() {
+                self.jump_to(ctx, i);
+                return;
+            }
         }
         self.maybe_fill_radio(ctx);
         if let Some(nx) = self.next_playable(1) {
@@ -2533,6 +2566,7 @@ pub(crate) mod tests {
         let mut app = SonoraApp::new(Backend::new_headless());
         app.settings.infinite = false;
         app.settings.loop_one = false;
+        app.settings.loop_queue = false;
         app.settings.shuffle = false;
         // Boot arms a fill when the loaded settings already want infinite.
         // These tests turn that off and must not hit the network.
@@ -2925,6 +2959,109 @@ pub(crate) mod tests {
         app.on_report(end, &ctx);
         assert_eq!(app.player.index, Some(0), "loop stays on the same track");
         assert!(app.player.awaiting.is_some(), "loop starts the track again");
+    }
+
+    /// Loop queue plays through, then the last track starts the first
+    /// playable row. A dead head is skipped. The middle of the queue
+    /// still advances.
+    #[test]
+    fn loop_queue_wraps_to_the_first_playable_track() {
+        let ctx = egui::Context::default();
+        // Each `test_app` holds the persistence lock for its whole life.
+        // Drop one before the next or the second lock deadlocks this thread.
+        {
+            let mut app = test_app();
+            app.settings.loop_queue = true;
+            app.play_queue(
+                &ctx,
+                vec![
+                    entry("s1-lq", "One", "A", 180_000),
+                    entry("s2-lq", "Two", "B", 200_000),
+                ],
+                0,
+            );
+            ack_load(&mut app);
+            app.on_report(
+                player_report("s1-lq", "One", "A", true, 1_000, 180_000),
+                &ctx,
+            );
+            app.on_report(
+                player_report("s1-lq", "One", "A", false, 180_000, 180_000),
+                &ctx,
+            );
+            assert_eq!(
+                app.player.index,
+                Some(1),
+                "a track with a successor still advances"
+            );
+        }
+        {
+            let mut app = test_app();
+            app.settings.loop_queue = true;
+            app.play_queue(
+                &ctx,
+                vec![
+                    entry("s1-lq2", "One", "A", 180_000),
+                    entry("s2-lq2", "Two", "B", 200_000),
+                    entry("s3-lq2", "Three", "C", 190_000),
+                ],
+                2,
+            );
+            ack_load(&mut app);
+            app.player.mark_dead("s1-lq2", "unplayable");
+            app.on_report(
+                player_report("s3-lq2", "Three", "C", true, 1_000, 190_000),
+                &ctx,
+            );
+            app.on_report(
+                player_report("s3-lq2", "Three", "C", false, 190_000, 190_000),
+                &ctx,
+            );
+            assert_eq!(app.player.index, Some(1), "wrap skips a dead head");
+            assert!(app.player.awaiting.is_some(), "the next pass starts");
+            assert_eq!(app.status, "Looping the queue");
+        }
+        {
+            let mut app = test_app();
+            app.settings.loop_queue = true;
+            app.play_queue(&ctx, vec![entry("s1-soloq", "One", "A", 180_000)], 0);
+            ack_load(&mut app);
+            app.on_report(
+                player_report("s1-soloq", "One", "A", true, 1_000, 180_000),
+                &ctx,
+            );
+            app.on_report(
+                player_report("s1-soloq", "One", "A", false, 180_000, 180_000),
+                &ctx,
+            );
+            assert_eq!(app.player.index, Some(0), "a one-song queue stays put");
+            assert!(app.player.awaiting.is_some(), "a one-song queue restarts");
+        }
+    }
+
+    #[test]
+    fn next_and_previous_wrap_when_loop_queue_is_on() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.settings.loop_queue = true;
+        app.play_queue(
+            &ctx,
+            vec![
+                entry("s1-lqn", "One", "A", 180_000),
+                entry("s2-lqn", "Two", "B", 200_000),
+            ],
+            1,
+        );
+        ack_load(&mut app);
+        app.on_next(&ctx);
+        assert_eq!(app.player.index, Some(0), "next on the last track wraps");
+        ack_load(&mut app);
+        app.on_prev(&ctx);
+        assert_eq!(
+            app.player.index,
+            Some(1),
+            "previous on the first track wraps"
+        );
     }
 
     /// A user pause owns the stop: no auto-advance, even with the playhead
@@ -3410,26 +3547,40 @@ pub(crate) mod tests {
         app.player.radio_fetching = false;
         app.player.radio.clear();
         app.settings.infinite = false;
-        app.settings.loop_one = true;
+        app.settings.loop_queue = true;
         app.cycle_mode();
         assert!(app.settings.infinite);
+        assert!(!app.settings.loop_queue);
         assert!(app.player.radio_arm, "cycling back to infinite arms a fill");
         app.tick_player(&ctx);
         assert!(app.player.radio_fetching);
     }
 
     #[test]
-    fn mode_cycle_walks_off_loop_infinite_shuffle() {
+    fn mode_cycle_walks_off_loop_queue_infinite_shuffle() {
         let mut app = test_app();
-        assert!(!app.settings.loop_one && !app.settings.infinite && !app.settings.shuffle);
+        assert!(
+            !app.settings.loop_one
+                && !app.settings.loop_queue
+                && !app.settings.infinite
+                && !app.settings.shuffle
+        );
         app.cycle_mode();
-        assert!(app.settings.loop_one && !app.settings.infinite && !app.settings.shuffle);
+        assert!(app.settings.loop_one && !app.settings.loop_queue && !app.settings.infinite);
         app.cycle_mode();
-        assert!(!app.settings.loop_one && app.settings.infinite && !app.settings.shuffle);
+        assert!(app.settings.loop_queue && !app.settings.loop_one && !app.settings.infinite);
+        assert_eq!(app.status, "Looping the queue");
         app.cycle_mode();
-        assert!(!app.settings.loop_one && !app.settings.infinite && app.settings.shuffle);
+        assert!(app.settings.infinite && !app.settings.loop_queue && !app.settings.shuffle);
         app.cycle_mode();
-        assert!(!app.settings.loop_one && !app.settings.infinite && !app.settings.shuffle);
+        assert!(app.settings.shuffle && !app.settings.infinite && !app.settings.loop_queue);
+        app.cycle_mode();
+        assert!(
+            !app.settings.loop_one
+                && !app.settings.loop_queue
+                && !app.settings.infinite
+                && !app.settings.shuffle
+        );
     }
 
     #[test]
