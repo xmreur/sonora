@@ -373,6 +373,10 @@ pub struct Settings {
     // Playback (UI-side)
     pub infinite: bool,
     pub loop_one: bool,
+    /// Repeat the queue from the top after the last track. Missing from
+    /// older settings files, so it stays off.
+    #[serde(default)]
+    pub loop_queue: bool,
     /// Shuffle mode: the upcoming queue plays in random order, each
     /// track exactly once per pass; off restores playlist order.
     pub shuffle: bool,
@@ -441,6 +445,7 @@ impl Default for Settings {
             debug: false,
             infinite: true,
             loop_one: false,
+            loop_queue: false,
             shuffle: false,
             volume: 80.0,
             advanced_auth: false,
@@ -2006,9 +2011,8 @@ impl SonoraApp {
         ui.add_space(10.0);
     }
 
-    /// off → loop-one → infinite queue → shuffle → off (the old cycle
-    /// button, with shuffle as its fourth mode). The modes are mutually
-    /// exclusive: entering one leaves the others.
+    /// off → loop-one → loop queue → infinite queue → shuffle → off.
+    /// The modes are mutually exclusive: entering one leaves the others.
     pub fn cycle_mode(&mut self) {
         if self.jam.is_guest() && !self.jam.applying {
             self.set_status("Only the host can change playback mode.");
@@ -2016,6 +2020,10 @@ impl SonoraApp {
         }
         if self.settings.loop_one {
             self.settings.loop_one = false;
+            self.settings.loop_queue = true;
+            self.set_status("Looping the queue");
+        } else if self.settings.loop_queue {
+            self.settings.loop_queue = false;
             self.settings.infinite = true;
             self.player.cancel_radio_retry();
             self.player.arm_radio();
@@ -2753,20 +2761,22 @@ impl SonoraApp {
             None
         };
         let tip = if self.settings.loop_one {
-            "Playback mode: loop one (click for infinite queue)"
+            "Playback mode: loop one (click for loop queue)"
+        } else if self.settings.loop_queue {
+            "Playback mode: loop queue (click for infinite queue)"
         } else if self.settings.infinite {
             "Playback mode: infinite queue (click for shuffle)"
         } else if self.settings.shuffle {
             "Playback mode: shuffle (click for off)"
         } else {
-            "Playback mode: off (click for loop)"
+            "Playback mode: off (click for loop one)"
         };
         let (mrect, mresp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
         if mresp.hovered() {
             ui.painter()
                 .rect_filled(mrect, egui::CornerRadius::from(17.0), c::PANEL2);
         }
-        let mode_on = badge.is_some() || self.settings.shuffle;
+        let mode_on = badge.is_some() || self.settings.loop_queue || self.settings.shuffle;
         let mode_color = if mode_on { c::ACCENT2 } else { c::TEXT };
         if self.settings.shuffle {
             icons::shuffle(ui.painter(), mrect, mode_color);

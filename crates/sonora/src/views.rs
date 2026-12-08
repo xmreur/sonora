@@ -2898,9 +2898,10 @@ impl SonoraApp {
                 .changed()
             {
                 if self.settings.infinite {
-                    // Loop-one would still repeat the song and ignore
-                    // the queue fill this checkbox just turned on.
+                    // A loop would still repeat and ignore the queue fill
+                    // this checkbox just turned on.
                     self.settings.loop_one = false;
+                    self.settings.loop_queue = false;
                     self.player.cancel_radio_retry();
                     self.player.arm_radio();
                 } else {
@@ -5098,7 +5099,10 @@ impl SonoraApp {
                 ui,
                 |ui| {
                     ui.label(RichText::new("Queue").size(14.0).color(c::TEXT));
-                    dim_note(ui, "Loop, infinite, and shuffle are on the player bar.");
+                    dim_note(
+                        ui,
+                        "Loop one, loop queue, infinite, and shuffle are on the player bar.",
+                    );
                 },
                 |ui| {
                     ui.label(RichText::new(tracks).size(14.0).color(c::DIM));

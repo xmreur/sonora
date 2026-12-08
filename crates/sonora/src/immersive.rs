@@ -1712,7 +1712,7 @@ impl SonoraApp {
         } else {
             None
         };
-        let mode_on = badge.is_some() || self.settings.shuffle;
+        let mode_on = badge.is_some() || self.settings.loop_queue || self.settings.shuffle;
 
         ui.add_enabled_ui(have, |ui| {
             if icons::button(ui, vec2(40.0, 40.0), icons::previous, "Previous").clicked() {
@@ -1729,7 +1729,7 @@ impl SonoraApp {
                 let ctx = ui.ctx().clone();
                 self.on_next(&ctx);
             }
-            // Playback mode (off → loop-one → infinite → shuffle).
+            // Playback mode (off → loop-one → loop queue → infinite → shuffle).
             let (mrect, mresp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
             if mresp.hovered() {
                 ui.painter()
@@ -1742,13 +1742,15 @@ impl SonoraApp {
                 icons::loop_icon(ui.painter(), mrect, mode_color, badge);
             }
             let tip = if self.settings.loop_one {
-                "Playback mode: loop one (click for infinite queue)"
+                "Playback mode: loop one (click for loop queue)"
+            } else if self.settings.loop_queue {
+                "Playback mode: loop queue (click for infinite queue)"
             } else if self.settings.infinite {
                 "Playback mode: infinite queue (click for shuffle)"
             } else if self.settings.shuffle {
                 "Playback mode: shuffle (click for off)"
             } else {
-                "Playback mode: off (click for loop)"
+                "Playback mode: off (click for loop one)"
             };
             if mresp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
