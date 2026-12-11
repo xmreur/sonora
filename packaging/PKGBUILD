@@ -1,6 +1,6 @@
 # Maintainer: you
 pkgname=sonora
-pkgver=0.1.23
+pkgver=0.1.24
 pkgrel=1
 pkgdesc="Native Apple Music client for Linux (egui UI, in-process playback)"
 arch=('x86_64')

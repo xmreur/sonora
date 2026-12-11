@@ -9,7 +9,7 @@
 ; set when a `plugins` dir sits next to the exe
 ; (crates/sonora/src/gst_bundle.rs).
 ;
-;   makensis /DVERSION=0.1.23 /DINSTALLER_ICON=<abs path to icon.ico> sonora.nsi
+;   makensis /DVERSION=0.1.24 /DINSTALLER_ICON=<abs path to icon.ico> sonora.nsi
 ;
 ; The in-app updater downloads this installer and launches it with
 ; ShellExecute (so UAC runs) and `/INSTDIR=<directory of the running
