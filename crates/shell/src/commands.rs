@@ -345,9 +345,7 @@ pub async fn search_catalog(
     state: &AppState,
     term: String,
 ) -> Result<apple_music_core::models::SearchResults, String> {
-    use apple_music_core::models::{
-        merge_search_results, normalize_search_term, rank_search_results, should_rank_results,
-    };
+    use apple_music_core::models::{merge_search_results, normalize_search_term};
     let dev = resolve_developer_token(state).await?;
     let provider = ResolvedProvider {
         dev,
@@ -355,19 +353,26 @@ pub async fn search_catalog(
     };
     let storefront = resolve_storefront(state, &provider).await;
     let client = ApiClient::new(&provider, &storefront).map_err(|e| e.to_string())?;
-    let mut out = client.search(&term, 25).await.map_err(|e| e.to_string())?;
-    // Punctuation-cleaned query can only add hits (merged, deduped).
+    // Apple's /search response is already relevance-ordered (popularity,
+    // title, artist, album, lyrics). Keep that order: a client-side
+    // name-only ranker buries canonical hits under exact-title covers.
+    // The punctuation-cleaned query is preferred (wrapping punctuation,
+    // e.g. `.diedlonely`, can weaken Apple's tokenizer); the raw query is
+    // merged behind it so cleanup can only add hits, never reorder them.
     let normalized = normalize_search_term(&term);
-    if !normalized.is_empty() && normalized != term.trim() {
-        if let Ok(extra) = client.search(&normalized, 25).await {
+    let primary = if normalized.is_empty() {
+        term.trim()
+    } else {
+        normalized.as_str()
+    };
+    let mut out = client
+        .search(primary, 25)
+        .await
+        .map_err(|e| e.to_string())?;
+    if primary != term.trim() {
+        if let Ok(extra) = client.search(&term, 25).await {
             out = merge_search_results(out, extra);
         }
-    }
-    // Short queries get relevance-ranked; lyric-like phrases keep Apple's
-    // blended title+lyric order (ranking those by title would bury hits
-    // that only match by lyrics).
-    if should_rank_results(&term) {
-        rank_search_results(&mut out, &term);
     }
     apply_dead_ids(state, &mut out.tracks);
     Ok(out)
