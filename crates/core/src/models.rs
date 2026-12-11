@@ -628,68 +628,10 @@ pub fn normalize_search_term(term: &str) -> String {
         .to_string()
 }
 
-/// Lowercase alphanumeric token stream for relevance comparison.
-fn relevance_key(s: &str) -> String {
-    s.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Relevance rank of a result name against the query (lower is better):
-/// exact → prefix → whole-word → substring → no match.
-fn relevance_score(name: &str, term: &str) -> u8 {
-    let n = relevance_key(name);
-    let t = relevance_key(term);
-    if t.is_empty() {
-        return 4;
-    }
-    if n == t {
-        return 0;
-    }
-    if n.starts_with(&t) {
-        return 1;
-    }
-    if n.split(' ').any(|w| w == t || w.starts_with(&t)) {
-        return 2;
-    }
-    if n.contains(&t) {
-        return 3;
-    }
-    4
-}
-
-/// Whether client-side relevance ranking applies to a query. Short
-/// queries (artist/title names) suffer Apple's fuzzy strays; long
-/// phrase-like queries are usually lyric snippets, which Apple already
-/// blends in a good order (title hits, then lyric hits) — and reranking
-/// those by title/artist would bury the very lyric matches sought.
-pub fn should_rank_results(term: &str) -> bool {
-    term.split_whitespace().count() < 4
-}
-
-/// Re-rank search results by textual relevance to the query (stable:
-/// Apple's order survives ties). Puts exact artist/title hits above
-/// fuzzy strays like a Coldplay song for a `.diedlonely` query.
-pub fn rank_search_results(results: &mut SearchResults, term: &str) {
-    results
-        .tracks
-        .sort_by_key(|t| relevance_score(&t.title, term).min(relevance_score(&t.artist, term)));
-    results
-        .albums
-        .sort_by_key(|a| relevance_score(&a.title, term).min(relevance_score(&a.artist, term)));
-    results
-        .playlists
-        .sort_by_key(|p| relevance_score(&p.name, term));
-    results
-        .artists
-        .sort_by_key(|a| relevance_score(&a.name, term));
-}
-
 /// Merge two searches (dedupe by id per section, original order wins).
 /// Used to union the raw and normalized query so punctuation cleanup
-/// can only add hits, never lose them.
+/// can only add hits, never lose them. Never reorders: the first set is
+/// Apple's own relevance order and stays first.
 pub fn merge_search_results(mut a: SearchResults, b: SearchResults) -> SearchResults {
     for t in b.tracks {
         if !a.tracks.iter().any(|x| x.id == t.id) {
@@ -1650,34 +1592,26 @@ mod tests {
     }
 
     #[test]
-    fn ranks_exact_hits_above_fuzzy_strays() {
-        let mut r = SearchResults::default();
-        r.tracks.push(Track {
-            id: "cold".into(),
-            title: "Adventure of a Lifetime".into(),
-            artist: "Coldplay".into(),
+    fn merge_keeps_apple_order() {
+        // Apple's first result is the canonical recording even though a
+        // cover carries the bare title. Merging must not reorder it.
+        let mut primary = SearchResults::default();
+        primary.tracks.push(Track {
+            id: "canonical".into(),
+            title: "Sunflower (Spider-Man: Into the Spider-Verse)".into(),
+            artist: "Post Malone & Swae Lee".into(),
             ..Default::default()
         });
-        r.tracks.push(Track {
-            id: "exact".into(),
-            title: "Bipolar".into(),
-            artist: ".diedlonely".into(),
+        let mut extra = SearchResults::default();
+        extra.tracks.push(Track {
+            id: "cover".into(),
+            title: "Sunflower".into(),
+            artist: "Karaoke Band".into(),
             ..Default::default()
         });
-        r.artists.push(Artist {
-            id: "a1".into(),
-            name: "Some Tribute Band".into(),
-            ..Default::default()
-        });
-        r.artists.push(Artist {
-            id: "a9".into(),
-            name: ".diedlonely".into(),
-            ..Default::default()
-        });
-        rank_search_results(&mut r, ".diedlonely");
-        assert_eq!(r.tracks[0].id, "exact");
-        assert_eq!(r.tracks[1].id, "cold");
-        assert_eq!(r.artists[0].id, "a9");
+        let m = merge_search_results(primary, extra);
+        let ids: Vec<&str> = m.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["canonical", "cover"]);
     }
 
     #[test]
@@ -1699,13 +1633,6 @@ mod tests {
         let m = merge_search_results(a, b);
         let ids: Vec<&str> = m.tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "2"]);
-    }
-
-    #[test]
-    fn ranking_applies_to_names_not_lyric_phrases() {
-        assert!(should_rank_results(".diedlonely"));
-        assert!(should_rank_results("Silent Bob"));
-        assert!(!should_rank_results("e non so piu chi sei te"));
     }
 
     #[test]
