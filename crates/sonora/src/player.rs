@@ -649,9 +649,10 @@ impl Default for PlayerUi {
 }
 
 impl PlayerUi {
-    /// Remember artwork templates for these tracks (first seen wins — a
-    /// session map of small strings, drained only by process exit).
+    /// Remember artwork templates for these tracks, capped so long browsing
+    /// sessions don't retain unbounded metadata maps.
     pub fn note_art(&mut self, tracks: &[Track]) {
+        const MAP_CAP: usize = 500;
         for t in tracks {
             if let Some(a) = &t.artwork {
                 if !a.url.is_empty() {
@@ -664,6 +665,33 @@ impl PlayerUi {
                 self.album_by_track
                     .entry(t.id.clone())
                     .or_insert_with(|| album.to_string());
+            }
+        }
+        if self.art_by_track.len() > MAP_CAP || self.album_by_track.len() > MAP_CAP {
+            let keep: HashSet<&str> = self.queue.iter().map(|e| e.item.id.as_str()).collect();
+            if self.art_by_track.len() > MAP_CAP {
+                let drop_keys: Vec<String> = self
+                    .art_by_track
+                    .keys()
+                    .filter(|k| !keep.contains(k.as_str()))
+                    .take(self.art_by_track.len() - MAP_CAP + 64)
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    self.art_by_track.remove(&k);
+                }
+            }
+            if self.album_by_track.len() > MAP_CAP {
+                let drop_keys: Vec<String> = self
+                    .album_by_track
+                    .keys()
+                    .filter(|k| !keep.contains(k.as_str()))
+                    .take(self.album_by_track.len() - MAP_CAP + 64)
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    self.album_by_track.remove(&k);
+                }
             }
         }
     }

@@ -16,17 +16,25 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use image::GenericImageView;
 
-/// GPU-side cap for decoded cover textures (48 MB ≈ 500 covers at 150²,
-/// or ~300 at 300²). Eviction is least-recently-used among covers the
-/// last frame did not ask for. A page that is showing more than the cap
-/// keeps those textures until the user leaves — dropping a visible cover
-/// flashes the letter tile for the whole refetch.
-const TEX_CAP: usize = 48 << 20;
+/// GPU-side cap for decoded cover textures (16 MB ≈ 45+ cards at 300²,
+/// or ~1,100 row thumbnails at 60²). Combined with viewport culling on
+/// lists and grids, this covers 2+ full screens without thrashing while
+/// keeping GPU/driver shadow RAM low.
+const TEX_CAP: usize = 16 << 20;
 
-/// Sized fetch for the dynamic background's raw source pixels (old
-/// `dynCoverBlob(art, 600)`). Deliberately the same 600² URL the
-/// theming palette pulls, so both share one thumbcache file and decode.
-pub const DYN_PIXEL_SIZE: u32 = 600;
+/// Sized fetch for the dynamic background's raw source pixels. Matches
+/// Kawarp's `BLUR_SIZE = 128` (which immediately downsamples to 128² before
+/// 8 Kawase blur passes) and the player bar's `art_px = 128` so all three
+/// share one tiny 64 KB texture and one thumbcache file.
+pub const DYN_PIXEL_SIZE: u32 = 128;
+
+/// Max cached theming palettes in RAM.
+const PALETTE_CAP: usize = 128;
+
+/// Cap concurrent artwork downloads + JPEG/PNG decodes so opening a dense
+/// grid never spikes 100+ simultaneous decoders across worker threads.
+static DECODE_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(6));
 
 /// How long a failed URL stays dark before `get` tries again. A transient
 /// timeout must not pin the letter tile for the whole process.
@@ -588,6 +596,29 @@ impl Covers {
         None
     }
 
+    /// Drop all unpinned textures immediately (e.g. when minimized to tray)
+    /// and return reclaimed pages to the OS.
+    pub fn trim_to_pinned(&mut self) {
+        let drop_keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| !self.pinned.contains(*k))
+            .cloned()
+            .collect();
+        let mut freed = 0usize;
+        for key in drop_keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.held.remove(&entry.hold);
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+                freed += entry.bytes;
+            }
+        }
+        self.pixel_ready.clear();
+        if freed > 0 {
+            shell::trim_allocator();
+        }
+    }
+
     /// Move finished fetches into textures (and their theming palettes),
     /// then evict past the byte cap. Call once per frame, before the views
     /// render.
@@ -601,6 +632,11 @@ impl Covers {
                     if !done.template.is_empty() && !self.palettes.contains_key(&done.template) {
                         let pal = extract_palette(&image);
                         if !pal.colors.is_empty() {
+                            if self.palettes.len() >= PALETTE_CAP {
+                                if let Some(drop_key) = self.palettes.keys().next().cloned() {
+                                    self.palettes.remove(&drop_key);
+                                }
+                            }
                             self.palettes.insert(done.template.clone(), pal);
                         }
                     }
@@ -652,6 +688,10 @@ impl Covers {
                 }
             }
         }
+        if !self.failed_at.is_empty() {
+            self.failed_at.retain(|_, at| at.elapsed() < FAIL_COOLDOWN);
+        }
+        let mut freed = 0usize;
         while self.bytes > self.cap {
             let Some(key) = self
                 .entries
@@ -666,7 +706,11 @@ impl Covers {
             if let Some(entry) = self.entries.remove(&key) {
                 self.held.remove(&entry.hold);
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
+                freed += entry.bytes;
             }
+        }
+        if freed >= (2 << 20) {
+            shell::trim_allocator();
         }
     }
 }
@@ -680,23 +724,36 @@ pub fn is_local_art(template: &str) -> bool {
     template.starts_with('/') || (template.len() > 2 && template.as_bytes()[1] == b':')
 }
 
-/// Disk-cached fetch (shell) + decode (image crate) of one sized cover.
+/// Disk-cached fetch (shell) + bounded off-thread decode of one sized cover.
 async fn fetch_decode(url: &str, size: u32) -> Result<ColorImage, String> {
+    let _permit = DECODE_SEM
+        .acquire()
+        .await
+        .map_err(|_| "decode semaphore closed".to_string())?;
     if is_local_art(url) {
-        let bytes = std::fs::read(url).map_err(|e| e.to_string())?;
-        return decode_image(&bytes, size);
+        let path = url.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            decode_image(&bytes, size)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     let path = shell::thumb_cache::thumb_cache(url.to_owned(), size).await?;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    match decode_image(&bytes, size) {
-        Ok(image) => Ok(image),
-        Err(e) => {
-            // A corrupt cache file would fail forever. Drop it so the next
-            // attempt hits the network.
-            let _ = std::fs::remove_file(&path);
-            Err(e)
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        match decode_image(&bytes, size) {
+            Ok(image) => Ok(image),
+            Err(e) => {
+                // A corrupt cache file would fail forever. Drop it so the next
+                // attempt hits the network.
+                let _ = std::fs::remove_file(&path);
+                Err(e)
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn hold_key(template: &str, size: u32) -> String {
@@ -924,5 +981,47 @@ mod tests {
         assert!(covers.held.contains_key(&hold_key("a", 60)));
         assert!(!covers.entries.contains_key(&second));
         assert!(!covers.held.contains_key(&hold_key("b", 60)));
+    }
+
+    #[test]
+    fn trim_to_pinned_drops_unpinned_covers_and_caps_palettes() {
+        let ctx = egui::Context::default();
+        let mut covers = Covers::default();
+        let kept = art_url("https://a/{w}x{h}.jpg", 60).unwrap();
+        let dropped = art_url("https://b/{w}x{h}.jpg", 60).unwrap();
+        covers.pinned.insert(kept.clone());
+        for (key, template) in [(&kept, "a"), (&dropped, "b")] {
+            covers
+                .tx
+                .send(Loaded {
+                    key: key.clone(),
+                    template: template.into(),
+                    size: 60,
+                    image: Some(solid(4, 4)),
+                })
+                .unwrap();
+        }
+        covers.pump(&ctx);
+        assert_eq!(covers.entries.len(), 2);
+        covers.trim_to_pinned();
+        assert_eq!(covers.entries.len(), 1);
+        assert!(covers.entries.contains_key(&kept));
+        assert!(!covers.entries.contains_key(&dropped));
+        assert_eq!(covers.bytes, 4 * 4 * 4);
+
+        for i in 0..(PALETTE_CAP + 10) {
+            let key = art_url(&format!("https://p{i}/{{w}}x{{h}}.jpg"), 60).unwrap();
+            covers
+                .tx
+                .send(Loaded {
+                    key,
+                    template: format!("p{i}"),
+                    size: 60,
+                    image: Some(solid(2, 2)),
+                })
+                .unwrap();
+        }
+        covers.pump(&ctx);
+        assert!(covers.palettes.len() <= PALETTE_CAP);
     }
 }

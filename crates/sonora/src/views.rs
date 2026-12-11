@@ -283,19 +283,45 @@ fn more_menu(ui: &mut Ui, tip: &str, menu: impl FnOnce(&mut Ui)) {
         .on_hover_cursor(egui::CursorIcon::PointingHand);
 }
 
-/// Wrap cards into rows of the auto-fill grid; returns the clicked index.
-fn card_grid(ui: &mut Ui, cards: &[Card]) -> Option<usize> {
-    let (_, width) = widgets::cards_layout(ui, 150.0);
+/// Vertical overscan (points) kept live above/below the scroll viewport so
+/// fast scrolling stays seamless while off-screen rows/cards skip cover
+/// fetches, texture pins, and text layout.
+const ROW_CULL_MARGIN: f32 = 240.0;
+const TRACK_ROW_H: f32 = 58.0;
+
+/// Row-culled card grid: only rows intersecting the scroll viewport (plus
+/// overscan) build cards and fetch cover textures.
+fn card_grid_culled(
+    ui: &mut Ui,
+    count: usize,
+    mut build_card: impl FnMut(&Ui, usize) -> Card,
+) -> Option<usize> {
+    let (cols, width) = widgets::cards_layout(ui, 150.0);
+    let cols = cols.max(1);
+    let card_h = width + 56.0;
+    let visible = ui.clip_rect().expand(ROW_CULL_MARGIN);
     let mut clicked = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
-        ui.horizontal_wrapped(|ui| {
-            for (i, card) in cards.iter().enumerate() {
-                if widgets::card(ui, width, card).clicked() {
-                    clicked = Some(i);
-                }
+        for row_start in (0..count).step_by(cols) {
+            let row_end = (row_start + cols).min(count);
+            let row_rect = Rect::from_min_size(
+                ui.cursor().min,
+                vec2(ui.available_width().max(1.0), card_h),
+            );
+            if !visible.intersects(row_rect) {
+                ui.allocate_exact_size(vec2(ui.available_width().max(1.0), card_h), Sense::hover());
+                continue;
             }
-        });
+            ui.horizontal(|ui| {
+                for i in row_start..row_end {
+                    let card = build_card(ui, i);
+                    if widgets::card(ui, width, &card).clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        }
     });
     clicked
 }
@@ -1168,63 +1194,56 @@ impl SonoraApp {
 
     // -- shared: cards ---------------------------------------------------------
 
-    /// Album cards with cover textures requested at `size` (letter tiles
-    /// until the fetch lands).
-    fn album_cards(&mut self, ui: &Ui, albums: &[Album], size: u32) -> Vec<Card> {
-        albums
-            .iter()
-            .map(|a| {
-                let mut card = album_card(a);
-                card.cover = a
-                    .artwork
-                    .as_ref()
-                    .and_then(|art| self.covers.get(ui.ctx(), &self.backend, &art.url, size));
-                card
-            })
-            .collect()
+    /// One album card with cover texture requested at `size` (called lazily
+    /// only for visible rows inside `card_grid_culled`).
+    fn album_card_with_cover(&mut self, ui: &Ui, a: &Album, size: u32) -> Card {
+        let mut card = album_card(a);
+        card.cover = a
+            .artwork
+            .as_ref()
+            .and_then(|art| self.covers.get(ui.ctx(), &self.backend, &art.url, size));
+        card
     }
 
-    /// Playlist cards with cover textures at `size`.
-    fn playlist_cards(&mut self, ui: &Ui, playlists: &[Playlist], size: u32) -> Vec<Card> {
-        playlists
-            .iter()
-            .map(|p| {
-                let mut card = playlist_card(p);
-                card.cover = p.artwork.as_ref().and_then(|art| {
-                    let ask = art
-                        .width
-                        .filter(|w| *w > 0)
-                        .map(|w| size.min(w))
-                        .unwrap_or(size)
-                        .max(16);
-                    self.covers.get(ui.ctx(), &self.backend, &art.url, ask)
-                });
-                card
-            })
-            .collect()
+    /// One playlist card with cover texture at `size`.
+    fn playlist_card_with_cover(&mut self, ui: &Ui, p: &Playlist, size: u32) -> Card {
+        let mut card = playlist_card(p);
+        card.cover = p.artwork.as_ref().and_then(|art| {
+            let ask = art
+                .width
+                .filter(|w| *w > 0)
+                .map(|w| size.min(w))
+                .unwrap_or(size)
+                .max(16);
+            self.covers.get(ui.ctx(), &self.backend, &art.url, ask)
+        });
+        card
     }
 
-    /// Artist portraits at `size` (letter tiles until the fetch lands).
+    /// One artist portrait card at `size`.
+    fn artist_card_with_cover(&mut self, ui: &Ui, a: &Artist, size: u32) -> Card {
+        let mut card = artist_card(a);
+        card.cover = a
+            .artwork
+            .as_ref()
+            .filter(|art| !art.url.is_empty())
+            .and_then(|art| {
+                let ask = art
+                    .width
+                    .filter(|w| *w > 0)
+                    .map(|w| size.min(w))
+                    .unwrap_or(size)
+                    .max(16);
+                self.covers.get(ui.ctx(), &self.backend, &art.url, ask)
+            });
+        card
+    }
+
+    /// Artist portraits at `size` (for `round_grid`, typically ≤ 10 items).
     fn artist_cards(&mut self, ui: &Ui, artists: &[Artist], size: u32) -> Vec<Card> {
         artists
             .iter()
-            .map(|a| {
-                let mut card = artist_card(a);
-                card.cover = a
-                    .artwork
-                    .as_ref()
-                    .filter(|art| !art.url.is_empty())
-                    .and_then(|art| {
-                        let ask = art
-                            .width
-                            .filter(|w| *w > 0)
-                            .map(|w| size.min(w))
-                            .unwrap_or(size)
-                            .max(16);
-                        self.covers.get(ui.ctx(), &self.backend, &art.url, ask)
-                    });
-                card
-            })
+            .map(|a| self.artist_card_with_cover(ui, a, size))
             .collect()
     }
 
@@ -1267,15 +1286,24 @@ impl SonoraApp {
             widgets::hint(ui, "No tracks match.");
             return;
         }
-        // Mirror entries drop dead/unavailable tracks before they can
-        // ever be played (old playTrack), and record art for the bar.
-        let entries = self.track_entries(tracks);
         let current_id = self.now_playing_id();
+        let visible = ui.clip_rect().expand(ROW_CULL_MARGIN);
         let mut acts: Vec<RowAct> = Vec::new();
         let mut nav: Vec<NavAct> = Vec::new();
 
         for (i, t) in tracks.iter().enumerate() {
             if !title_contains(&t.title, title_query) {
+                continue;
+            }
+            let row_rect = Rect::from_min_size(
+                ui.cursor().min,
+                vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+            );
+            if !visible.intersects(row_rect) {
+                ui.allocate_exact_size(
+                    vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+                    Sense::hover(),
+                );
                 continue;
             }
             let cover = t
@@ -1360,6 +1388,11 @@ impl SonoraApp {
             });
         }
 
+        let entries = if acts.is_empty() {
+            Vec::new()
+        } else {
+            self.track_entries(tracks)
+        };
         for act in acts {
             match act {
                 RowAct::Play(i) => {
@@ -1534,8 +1567,9 @@ impl SonoraApp {
         if !data.albums.is_empty() {
             widgets::h2(ui, "Top Albums");
             ui.add_space(8.0);
-            let cards = self.album_cards(ui, &data.albums, 300);
-            if let Some(i) = card_grid(ui, &cards) {
+            if let Some(i) = card_grid_culled(ui, data.albums.len(), |ui, i| {
+                self.album_card_with_cover(ui, &data.albums[i], 300)
+            }) {
                 let id = data.albums[i].id.clone();
                 self.open_album(&id);
             }
@@ -1544,8 +1578,9 @@ impl SonoraApp {
         if !data.playlists.is_empty() {
             widgets::h2(ui, "Top Playlists");
             ui.add_space(8.0);
-            let cards = self.playlist_cards(ui, &data.playlists, 300);
-            if let Some(i) = card_grid(ui, &cards) {
+            if let Some(i) = card_grid_culled(ui, data.playlists.len(), |ui, i| {
+                self.playlist_card_with_cover(ui, &data.playlists[i], 300)
+            }) {
                 let id = data.playlists[i].id.clone();
                 self.open_playlist(&id);
             }
@@ -1614,8 +1649,9 @@ impl SonoraApp {
             ui.add_space(14.0);
             widgets::h3(ui, "Albums");
             ui.add_space(6.0);
-            let cards = self.album_cards(ui, &data.albums, 300);
-            if let Some(i) = card_grid(ui, &cards) {
+            if let Some(i) = card_grid_culled(ui, data.albums.len(), |ui, i| {
+                self.album_card_with_cover(ui, &data.albums[i], 300)
+            }) {
                 let id = data.albums[i].id.clone();
                 self.open_album(&id);
             }
@@ -1625,8 +1661,9 @@ impl SonoraApp {
             ui.add_space(14.0);
             widgets::h3(ui, "Playlists");
             ui.add_space(6.0);
-            let cards = self.playlist_cards(ui, &data.playlists, 300);
-            if let Some(i) = card_grid(ui, &cards) {
+            if let Some(i) = card_grid_culled(ui, data.playlists.len(), |ui, i| {
+                self.playlist_card_with_cover(ui, &data.playlists[i], 300)
+            }) {
                 let id = data.playlists[i].id.clone();
                 self.open_playlist(&id);
             }
@@ -1636,8 +1673,9 @@ impl SonoraApp {
             ui.add_space(14.0);
             widgets::h3(ui, "Artists");
             ui.add_space(6.0);
-            let cards = self.artist_cards(ui, &data.artists, 300);
-            if let Some(i) = card_grid(ui, &cards) {
+            if let Some(i) = card_grid_culled(ui, data.artists.len(), |ui, i| {
+                self.artist_card_with_cover(ui, &data.artists[i], 300)
+            }) {
                 let id = data.artists[i].id.clone();
                 self.open_artist(&id);
             }
@@ -1819,61 +1857,79 @@ impl SonoraApp {
                 if shown.is_empty() {
                     widgets::hint(ui, "No playlists match.");
                 } else {
-                    // Cards with the old right-click menu (open / rename /
+                    // Row-culled cards with the right-click menu (open / rename /
                     // share / make private / play / delete).
-                    let cards = self.playlist_cards(ui, &shown, 300);
                     let mut clicked: Option<usize> = None;
                     let mut acts: Vec<GridAct> = Vec::new();
-                    let (_, width) = widgets::cards_layout(ui, 150.0);
+                    let (cols, width) = widgets::cards_layout(ui, 150.0);
+                    let cols = cols.max(1);
+                    let card_h = width + 56.0;
+                    let visible = ui.clip_rect().expand(ROW_CULL_MARGIN);
                     ui.scope(|ui| {
                         ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, card) in cards.iter().enumerate() {
-                                let resp = widgets::card(ui, width, card);
-                                if resp.clicked() {
-                                    clicked = Some(i);
-                                }
-                                let p = &shown[i];
-                                let editable = p.id.starts_with("p.") && p.can_edit != Some(false);
-                                resp.context_menu(|ui| {
-                                    if ui.button("Open").clicked() {
-                                        acts.push(GridAct::Open(i));
-                                        ui.close();
-                                    }
-                                    if editable && ui.button("Rename…").clicked() {
-                                        acts.push(GridAct::Rename(i));
-                                        ui.close();
-                                    }
-                                    if ui.button("Share…").clicked() {
-                                        acts.push(GridAct::Share(i));
-                                        ui.close();
-                                    }
-                                    // Keep the make-private entry visible while
-                                    // visibility is unknown (library list omits
-                                    // it) — the backend no-ops when already private.
-                                    let private = if p.is_public == Some(true) {
-                                        "Make private ✓ public"
-                                    } else {
-                                        "Make private…"
-                                    };
-                                    if p.id.starts_with("p.")
-                                        && p.is_public != Some(false)
-                                        && ui.button(private).clicked()
-                                    {
-                                        acts.push(GridAct::Unshare(i));
-                                        ui.close();
-                                    }
-                                    if ui.button("Play").clicked() {
-                                        acts.push(GridAct::Play(i));
-                                        ui.close();
-                                    }
-                                    if editable && ui.button("Delete…").clicked() {
-                                        acts.push(GridAct::Delete(i));
-                                        ui.close();
-                                    }
-                                });
+                        for row_start in (0..shown.len()).step_by(cols) {
+                            let row_end = (row_start + cols).min(shown.len());
+                            let row_rect = Rect::from_min_size(
+                                ui.cursor().min,
+                                vec2(ui.available_width().max(1.0), card_h),
+                            );
+                            if !visible.intersects(row_rect) {
+                                ui.allocate_exact_size(
+                                    vec2(ui.available_width().max(1.0), card_h),
+                                    Sense::hover(),
+                                );
+                                continue;
                             }
-                        });
+                            ui.horizontal(|ui| {
+                                for i in row_start..row_end {
+                                    let card = self.playlist_card_with_cover(ui, &shown[i], 300);
+                                    let resp = widgets::card(ui, width, &card);
+                                    if resp.clicked() {
+                                        clicked = Some(i);
+                                    }
+                                    let p = &shown[i];
+                                    let editable =
+                                        p.id.starts_with("p.") && p.can_edit != Some(false);
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Open").clicked() {
+                                            acts.push(GridAct::Open(i));
+                                            ui.close();
+                                        }
+                                        if editable && ui.button("Rename…").clicked() {
+                                            acts.push(GridAct::Rename(i));
+                                            ui.close();
+                                        }
+                                        if ui.button("Share…").clicked() {
+                                            acts.push(GridAct::Share(i));
+                                            ui.close();
+                                        }
+                                        // Keep the make-private entry visible while
+                                        // visibility is unknown (library list omits
+                                        // it) — the backend no-ops when already private.
+                                        let private = if p.is_public == Some(true) {
+                                            "Make private ✓ public"
+                                        } else {
+                                            "Make private…"
+                                        };
+                                        if p.id.starts_with("p.")
+                                            && p.is_public != Some(false)
+                                            && ui.button(private).clicked()
+                                        {
+                                            acts.push(GridAct::Unshare(i));
+                                            ui.close();
+                                        }
+                                        if ui.button("Play").clicked() {
+                                            acts.push(GridAct::Play(i));
+                                            ui.close();
+                                        }
+                                        if editable && ui.button("Delete…").clicked() {
+                                            acts.push(GridAct::Delete(i));
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
+                        }
                     });
 
                     if let Some(i) = clicked {
@@ -2927,8 +2983,8 @@ impl SonoraApp {
         });
         ui.add_space(6.0);
 
-        let entries = self.player.queue.clone();
-        if entries.is_empty() {
+        let queue_len = self.player.queue.len();
+        if queue_len == 0 {
             widgets::hint(ui, "Nothing queued.");
             return;
         }
@@ -2940,7 +2996,21 @@ impl SonoraApp {
             .id_salt("queue-pane")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (i, e) in entries.iter().enumerate() {
+                let visible = ui.clip_rect().expand(ROW_CULL_MARGIN);
+                for i in 0..queue_len {
+                    let row_rect = Rect::from_min_size(
+                        ui.cursor().min,
+                        vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+                    );
+                    let need_scroll = current == Some(i) && follow != current;
+                    if !need_scroll && !visible.intersects(row_rect) {
+                        ui.allocate_exact_size(
+                            vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+                            Sense::hover(),
+                        );
+                        continue;
+                    }
+                    let e = self.player.queue[i].clone();
                     let title = e
                         .item
                         .title
@@ -3035,6 +3105,11 @@ impl SonoraApp {
             });
         self.queue_follow = current;
 
+        let entries = if acts.is_empty() {
+            Vec::new()
+        } else {
+            self.player.queue.clone()
+        };
         for act in acts {
             match act {
                 QueueAct::Jump(i) => {
@@ -3546,8 +3621,10 @@ impl SonoraApp {
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let tex = if let Some(banner) = detail.artist.banner.as_ref().filter(|a| !a.url.is_empty())
         {
-            let bw = 1400u32;
-            let bh = ((bw as f32) * aspect).round().clamp(420.0, 1000.0) as u32;
+            let bw = ((width * ui.ctx().pixels_per_point()).clamp(600.0, 1200.0) / 200.0).round()
+                as u32
+                * 200;
+            let bh = ((bw as f32) * aspect).round().clamp(300.0, 800.0) as u32;
             self.covers
                 .get_box(ui.ctx(), &self.backend, &banner.url, bw, bh)
         } else {
@@ -3555,8 +3632,8 @@ impl SonoraApp {
                 let ask = a
                     .width
                     .filter(|w| *w > 0)
-                    .map(|w| 1000.min(w))
-                    .unwrap_or(1000)
+                    .map(|w| 600.min(w))
+                    .unwrap_or(600)
                     .max(16);
                 self.covers.get(ui.ctx(), &self.backend, &a.url, ask)
             })
@@ -3579,7 +3656,7 @@ impl SonoraApp {
             pos2(rect.left() + 24.0, (rect.bottom() - band_h).max(rect.top())),
             pos2(rect.right() - 24.0, rect.bottom() - 10.0),
         );
-        let name_px = (width * 0.052).clamp(30.0, 44.0);
+        let name_px = ((width * 0.052).clamp(30.0, 44.0) / 2.0).round() * 2.0;
         let playable = !detail.top_songs.is_empty();
         let mut overlay = ui.new_child(
             egui::UiBuilder::new()
@@ -3758,27 +3835,20 @@ impl SonoraApp {
             );
         });
         ui.add_space(6.0);
-        let cards = self.release_cards(ui, albums);
-        if let Some(i) = card_grid(ui, &cards) {
+        if let Some(i) = card_grid_culled(ui, albums.len(), |ui, i| {
+            let album = &albums[i];
+            let mut card = Card::new(&album.title, &release_meta(album));
+            card.cover = album
+                .artwork
+                .as_ref()
+                .filter(|a| !a.url.is_empty())
+                .and_then(|art| self.covers.get(ui.ctx(), &self.backend, &art.url, 300));
+            card
+        }) {
             let album_id = albums[i].id.clone();
             self.open_album(&album_id);
         }
         ui.add_space(14.0);
-    }
-
-    fn release_cards(&mut self, ui: &Ui, albums: &[Album]) -> Vec<Card> {
-        albums
-            .iter()
-            .map(|album| {
-                let mut card = Card::new(&album.title, &release_meta(album));
-                card.cover = album
-                    .artwork
-                    .as_ref()
-                    .filter(|a| !a.url.is_empty())
-                    .and_then(|art| self.covers.get(ui.ctx(), &self.backend, &art.url, 300));
-                card
-            })
-            .collect()
     }
 
     // -- playlist detail -------------------------------------------------------------
@@ -4456,8 +4526,8 @@ impl SonoraApp {
         groups: &[(String, Vec<shell::downloads::DownloadEntry>)],
     ) -> Option<String> {
         let root = self.backend.state.downloads.root();
-        let mut cards = Vec::with_capacity(groups.len());
-        for (album, tracks) in groups {
+        card_grid_culled(ui, groups.len(), |ui, i| {
+            let (album, tracks) = &groups[i];
             let artist = tracks
                 .iter()
                 .find_map(|t| (!t.artist.trim().is_empty()).then_some(t.artist.as_str()))
@@ -4475,9 +4545,9 @@ impl SonoraApp {
                         .map(|path| path.display().to_string())
                 })
                 .and_then(|path| self.covers.get(ui.ctx(), &self.backend, &path, 300));
-            cards.push(card);
-        }
-        card_grid(ui, &cards).map(|i| groups[i].0.clone())
+            card
+        })
+        .map(|i| groups[i].0.clone())
     }
 
     fn download_album_page(
@@ -4531,11 +4601,24 @@ impl SonoraApp {
 
     fn paint_download_tracks(&mut self, ui: &mut Ui, tracks: &[shell::downloads::DownloadEntry]) {
         let current = self.now_playing_id();
-        let mirrors = download_mirrors(&self.backend.state.downloads.root(), tracks);
+        let root = self.backend.state.downloads.root();
+        let visible = ui.clip_rect().expand(ROW_CULL_MARGIN);
         let mut play_at: Option<usize> = None;
         let mut remove_id: Option<String> = None;
         for (i, track) in tracks.iter().enumerate() {
-            let art = mirrors[i].art.clone();
+            let row_rect = Rect::from_min_size(
+                ui.cursor().min,
+                vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+            );
+            if !visible.intersects(row_rect) {
+                ui.allocate_exact_size(
+                    vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+                    Sense::hover(),
+                );
+                continue;
+            }
+            let art = shell::downloads::existing_cover(&root, track.album_id.as_deref(), &track.id)
+                .map(|p| p.display().to_string());
             let cover = art
                 .as_deref()
                 .and_then(|path| self.covers.get(ui.ctx(), &self.backend, path, 60));
@@ -4577,6 +4660,7 @@ impl SonoraApp {
             });
         }
         if let Some(i) = play_at {
+            let mirrors = download_mirrors(&root, tracks);
             let ctx = ui.ctx().clone();
             self.play_queue(&ctx, mirrors, i);
         }
@@ -4662,8 +4746,8 @@ impl SonoraApp {
     }
 
     fn file_grid(&mut self, ui: &mut Ui, groups: &[FileGroup]) -> Option<FilesOpen> {
-        let mut cards = Vec::with_capacity(groups.len());
-        for group in groups {
+        card_grid_culled(ui, groups.len(), |ui, i| {
+            let group = &groups[i];
             let face = file_face(group);
             let mut card = widgets::Card::new(&face.card_title, &face.card_sub);
             card.cover = group
@@ -4674,9 +4758,9 @@ impl SonoraApp {
                     let path = self.file_cover(ui.ctx(), track)?;
                     self.covers.get(ui.ctx(), &self.backend, &path, 300)
                 });
-            cards.push(card);
-        }
-        card_grid(ui, &cards).map(|i| groups[i].open.clone())
+            card
+        })
+        .map(|i| groups[i].open.clone())
     }
 
     fn file_album_page(&mut self, ui: &mut Ui, group: &FileGroup) {
@@ -4720,8 +4804,20 @@ impl SonoraApp {
 
     fn paint_file_tracks(&mut self, ui: &mut Ui, tracks: &[shell::files_lib::LocalTrack]) {
         let current = self.now_playing_id();
+        let visible = ui.clip_rect().expand(ROW_CULL_MARGIN);
         let mut act: Option<FileAct> = None;
         for (i, track) in tracks.iter().enumerate() {
+            let row_rect = Rect::from_min_size(
+                ui.cursor().min,
+                vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+            );
+            if !visible.intersects(row_rect) {
+                ui.allocate_exact_size(
+                    vec2(ui.available_width().max(1.0), TRACK_ROW_H),
+                    Sense::hover(),
+                );
+                continue;
+            }
             let art = self.file_cover(ui.ctx(), track);
             let cover = art
                 .as_deref()

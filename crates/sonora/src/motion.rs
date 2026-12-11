@@ -117,23 +117,26 @@ struct Decoder {
     tex: Option<TextureHandle>,
     /// Texture pixel size (cover-crop math at paint time).
     size: [usize; 2],
-    /// Reused pixel scratch: the decoder writes each frame here once, then
-    /// one copy hands it to the texture.
-    scratch: Vec<Color32>,
 }
 
 impl Decoder {
-    /// Tear the pipeline down cleanly (GStreamer wants NULL before free).
+    /// Tear the pipeline down cleanly (GStreamer wants NULL before free)
+    /// and return reclaimed glibc pages to the OS.
     fn stop(self) {
         let _ = self.wrap.set_state(gst::State::Null);
+        drop(self.tex);
+        drop(self.sink);
+        drop(self.play);
+        drop(self.wrap);
+        shell::trim_allocator();
     }
 }
 
 /// Animated-cover state for the whole app (fetch cache + running slots).
 pub struct MotionUi {
-    /// GStreamer usable (init succeeded). Latched once: when false every
-    /// surface silently keeps its static cover.
-    ok: bool,
+    /// GStreamer init state, initialized lazily on first decoder demand so
+    /// plugin registries and GLib buffers stay unloaded until needed.
+    gst_ok: Option<bool>,
     slots: HashMap<Slot, SlotView>,
     /// Running pipelines, keyed by the HLS URL.
     decoders: HashMap<String, Decoder>,
@@ -159,16 +162,12 @@ pub struct MotionUi {
 }
 
 impl MotionUi {
-    /// Load the manifest cache and initialize GStreamer. Must run on the
-    /// main thread (gstreamer-rs thread assertions, eframe's UI thread).
+    /// Load the manifest cache; GStreamer itself initializes lazily on the
+    /// first `demand()` with a URL (still on the main UI thread).
     pub fn new() -> Self {
-        // Packaged installs (Windows setup, macOS .app) ship the runtime;
-        // point GStreamer at their plugin dirs before the first init.
-        crate::gst_bundle::ensure_plugin_path();
-        let ok = gstreamer::init().is_ok();
         let (tx, rx) = channel();
         Self {
-            ok,
+            gst_ok: None,
             slots: HashMap::new(),
             decoders: HashMap::new(),
             art: load_disk(),
@@ -184,6 +183,23 @@ impl MotionUi {
         }
     }
 
+    fn ensure_gst(&mut self) -> bool {
+        *self.gst_ok.get_or_insert_with(|| {
+            // Packaged installs (Windows setup, macOS .app) ship the runtime;
+            // point GStreamer at their plugin dirs before the first init.
+            crate::gst_bundle::ensure_plugin_path();
+            gstreamer::init().is_ok()
+        })
+    }
+
+    /// Tear down every active GStreamer decoder (e.g. when minimized to tray).
+    pub fn release_all(&mut self) {
+        self.slots.clear();
+        for (_, dec) in self.decoders.drain() {
+            dec.stop();
+        }
+    }
+
     /// The UI pass is about to demand slots. `tick` only sweeps after this.
     pub fn note_ui_frame(&mut self) {
         self.ui_since_tick = true;
@@ -192,7 +208,7 @@ impl MotionUi {
     /// Manifest url for a surface, square-first with the tall fallback
     /// (old `motionUrlFor`: detail only ever took the square rendition).
     pub fn url(&self, key: &str, slot: Slot) -> Option<String> {
-        if !self.ok {
+        if self.gst_ok == Some(false) {
             return None;
         }
         manifest(&self.art, key).and_then(|m| pick_url(m, slot))
@@ -213,7 +229,7 @@ impl MotionUi {
         song: Option<String>,
         album: Option<String>,
     ) {
-        if !self.ok || self.art.contains_key(key) {
+        if self.gst_ok == Some(false) || self.art.contains_key(key) {
             return;
         }
         if self.retry_at.get(key).is_some_and(|at| now_ms() < *at) {
@@ -327,13 +343,16 @@ impl MotionUi {
     /// key/url detaches the slot; a missing url leaves the static cover.
     /// Slots that ask for the same URL share one pipeline.
     pub fn demand(&mut self, slot: Slot, key: &str, url: Option<&str>) {
-        if !self.ok {
+        if self.gst_ok == Some(false) {
             return;
         }
         let Some(url) = url else {
             self.release(slot);
             return;
         };
+        if !self.ensure_gst() {
+            return;
+        }
         if let Some(view) = self.slots.get_mut(&slot) {
             if view.key == key && view.url == url {
                 view.demanded = true;
@@ -387,7 +406,7 @@ impl MotionUi {
     /// messages (loop on EOS, tear down on error), pull fresh frames into
     /// textures, follow playback state, and keep the repaint cadence.
     pub fn tick(&mut self, ctx: &egui::Context, playing: bool) {
-        if !self.ok {
+        if self.gst_ok == Some(false) {
             return;
         }
         // Sweep only after a UI frame. A logic-only tick (window hidden)
@@ -475,21 +494,11 @@ impl MotionUi {
             t_pull += pull_at.elapsed().as_secs_f32() * 1000.0;
             if let Some(sample) = last {
                 let copy_at = std::time::Instant::now();
-                if let Some((w, h)) = copy_frame(&sample, &mut dec.scratch) {
-                    let s = w.min(h);
-                    let pixels = match square_crop(w, h, &dec.scratch) {
-                        Some(cropped) => cropped,
-                        // Already square: the scratch is reused next tick.
-                        None => dec.scratch.clone(),
-                    };
-                    let size = [s, s];
+                if let Some(img) = extract_square_frame(&sample) {
+                    let size = img.size;
                     t_copy += copy_at.elapsed().as_secs_f32() * 1000.0;
                     let upload_at = std::time::Instant::now();
-                    let img = Arc::new(ColorImage {
-                        size,
-                        source_size: egui::vec2(size[0] as f32, size[1] as f32),
-                        pixels,
-                    });
+                    let img = Arc::new(img);
                     dec.size = size;
                     if let Some(tex) = dec.tex.as_mut() {
                         tex.set(img, TextureOptions::default());
@@ -648,7 +657,6 @@ fn start(url: &str) -> Result<Decoder, String> {
         playing: false,
         tex: None,
         size: [0, 0],
-        scratch: Vec::new(),
     })
 }
 
@@ -659,23 +667,27 @@ fn set_str(element: &gst::Element, name: &str, value: &str) {
     }
 }
 
-/// Shrink the queues playbin inserts. Adaptive demuxers keep 30s of
-/// segments by default; a cover loop only needs a short lookahead.
+/// Shrink the queues and decoder thread pools playbin inserts. Adaptive
+/// demuxers keep 30s of segments and FFmpeg `avdec_*` defaults to `nproc`
+/// frame-decode threads (~60-100 MB DPB on 16-core hosts); a 768p@24fps
+/// cover loop only needs 2 threads and a short lookahead.
 fn limit_pipeline_memory(element: &gst::Element) {
-    if element.factory().is_some_and(|f| f.name() == "multiqueue") {
-        set_str(element, "max-size-buffers", "4");
-        set_str(element, "max-size-bytes", "2097152");
-        set_str(element, "max-size-time", "1000000000");
+    if let Some(factory) = element.factory() {
+        let name = factory.name();
+        if name == "multiqueue" || name == "queue" || name == "queue2" {
+            set_str(element, "max-size-buffers", "2");
+            set_str(element, "max-size-bytes", "2097152");
+            set_str(element, "max-size-time", "1000000000");
+        } else if name.starts_with("avdec_") {
+            set_str(element, "max-threads", "2");
+        }
     }
-    set_str(element, "max-buffering-time", "3000000000");
+    set_str(element, "max-buffering-time", "2000000000");
 }
 
-/// Copy one RGBA frame into `out`, reusing its allocation.
-///
-/// `Color32` is a `repr(C)` RGBA byte quad, so a row of bytes *is* a row of
-/// colors: the frame reaches the texture in one copy, where it used to take
-/// a byte copy into a scratch buffer plus a second copy into `ColorImage`.
-fn copy_frame(sample: &gst::Sample, out: &mut Vec<Color32>) -> Option<(usize, usize)> {
+/// Copy and center-crop one RGBA frame directly into a square `ColorImage`
+/// in a single allocation (no persistent `scratch` + per-frame clone).
+fn extract_square_frame(sample: &gst::Sample) -> Option<ColorImage> {
     let caps = sample.caps()?;
     let structure = caps.structure(0)?;
     let w = structure.get::<i32>("width").ok()? as usize;
@@ -683,51 +695,43 @@ fn copy_frame(sample: &gst::Sample, out: &mut Vec<Color32>) -> Option<(usize, us
     let buf = sample.buffer()?;
     let map = buf.map_readable().ok()?;
     let row = w.checked_mul(4)?;
-    if h == 0 || map.len() < h * row {
+    if w == 0 || h == 0 || map.len() < h * row {
         return None;
     }
-    // Row stride comes from the video meta. Guessing it from the buffer
-    // length shears the frame whenever the allocator adds tail padding.
     let stride = buf
         .meta::<gst_video::VideoMeta>()
         .and_then(|m| m.stride().first().copied())
         .map(|s| s.unsigned_abs() as usize)
         .filter(|s| *s >= row && h * *s <= map.len())
         .unwrap_or(row);
-    out.clear();
-    out.reserve(w * h);
-    for y in 0..h {
-        let start = y * stride;
-        let end = start + row;
-        if end > map.len() {
-            out.clear();
-            return None;
-        }
-        // SAFETY: the caps say RGBA and the row bounds were just checked, so
-        // each 4-byte group is one pixel; `Color32` has no padding.
-        let px =
-            unsafe { std::slice::from_raw_parts(map[start..end].as_ptr() as *const Color32, w) };
-        out.extend_from_slice(px);
-    }
-    Some((w, h))
+    crop_rgba_rows(&map, w, h, stride)
 }
 
-/// Center-crop to a square — the old CSS `object-fit: cover` step, done on
-/// delivery so every paint site can treat motion like a square still.
-fn square_crop(w: usize, h: usize, src: &[Color32]) -> Option<Vec<Color32>> {
-    let s = w.min(h);
-    if s == w && s == h {
-        // Already square: the caller reuses its scratch, no extra copy.
+fn crop_rgba_rows(raw: &[u8], w: usize, h: usize, stride: usize) -> Option<ColorImage> {
+    let row = w.checked_mul(4)?;
+    if w == 0 || h == 0 || stride < row || raw.len() < h.checked_mul(stride)? {
         return None;
     }
+    let s = w.min(h);
     let ox = (w - s) / 2;
     let oy = (h - s) / 2;
-    let mut out = Vec::with_capacity(s * s);
+    let mut pixels = Vec::with_capacity(s * s);
     for y in 0..s {
-        let start = (oy + y) * w + ox;
-        out.extend_from_slice(&src[start..start + s]);
+        let start = (oy + y) * stride + ox * 4;
+        let end = start + s * 4;
+        if end > raw.len() {
+            return None;
+        }
+        // SAFETY: caps are RGBA and bounds were checked; Color32 is repr(C) 4×u8.
+        let px =
+            unsafe { std::slice::from_raw_parts(raw[start..end].as_ptr() as *const Color32, s) };
+        pixels.extend_from_slice(px);
     }
-    Some(out)
+    Some(ColorImage {
+        size: [s, s],
+        source_size: egui::vec2(s as f32, s as f32),
+        pixels,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -881,29 +885,39 @@ mod tests {
     }
 
     fn gray(v: u8) -> Color32 {
-        Color32::from_rgb(v, v, v)
+        Color32::from_rgba_unmultiplied(v, v, v, 255)
+    }
+
+    fn rgba_bytes(vals: &[u8]) -> Vec<u8> {
+        vals.iter().flat_map(|&v| [v, v, v, 255]).collect()
     }
 
     #[test]
-    fn square_crop_centers_wide_and_tall() {
+    fn crop_rgba_rows_centers_wide_and_tall() {
         // 4×2 wide frame: crop x∈{1,2} of both rows.
-        let wide: Vec<Color32> = [0, 10, 20, 255, 0, 30, 40, 255]
-            .into_iter()
-            .map(gray)
-            .collect();
-        let out = square_crop(4, 2, &wide).unwrap();
-        assert_eq!(out, vec![gray(10), gray(20), gray(30), gray(40)]);
+        let wide = rgba_bytes(&[0, 10, 20, 255, 0, 30, 40, 255]);
+        let out = crop_rgba_rows(&wide, 4, 2, 4 * 4).unwrap();
+        assert_eq!(out.size, [2, 2]);
+        assert_eq!(out.pixels, vec![gray(10), gray(20), gray(30), gray(40)]);
 
         // Tall: 2×4, crop the center rows.
-        let tall: Vec<Color32> = [0, 0, 1, 2, 3, 4, 0, 0].into_iter().map(gray).collect();
-        let out = square_crop(2, 4, &tall).unwrap();
-        assert_eq!(out, vec![gray(1), gray(2), gray(3), gray(4)]);
+        let tall = rgba_bytes(&[0, 0, 1, 2, 3, 4, 0, 0]);
+        let out = crop_rgba_rows(&tall, 2, 4, 2 * 4).unwrap();
+        assert_eq!(out.size, [2, 2]);
+        assert_eq!(out.pixels, vec![gray(1), gray(2), gray(3), gray(4)]);
     }
 
     #[test]
-    fn square_crop_passes_through_square() {
-        let px = vec![gray(7); 2 * 2];
-        assert!(square_crop(2, 2, &px).is_none());
+    fn crop_rgba_rows_handles_square_and_stride_padding() {
+        // 2×2 square with 4 bytes of padding per row (stride = 12).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&rgba_bytes(&[7, 8]));
+        raw.extend_from_slice(&[99; 4]);
+        raw.extend_from_slice(&rgba_bytes(&[9, 10]));
+        raw.extend_from_slice(&[99; 4]);
+        let out = crop_rgba_rows(&raw, 2, 2, 12).unwrap();
+        assert_eq!(out.size, [2, 2]);
+        assert_eq!(out.pixels, vec![gray(7), gray(8), gray(9), gray(10)]);
     }
 
     #[test]

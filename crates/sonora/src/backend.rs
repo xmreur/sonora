@@ -53,6 +53,9 @@ impl Backend {
     pub fn new() -> Self {
         shell::paths::init_default_config_dir();
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .enable_all()
             .build()
             .expect("tokio runtime");
@@ -81,6 +84,9 @@ impl Backend {
     pub fn new_headless() -> Self {
         shell::paths::init_default_config_dir();
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .enable_all()
             .build()
             .expect("tokio runtime");

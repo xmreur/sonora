@@ -17,6 +17,7 @@ pub mod paths;
 pub mod thumb_cache;
 pub mod updater;
 
+pub use am_playback::audio::{trim_allocator, tune_allocator};
 pub use app_state::AppState;
 pub use discord::{DiscordManager, PresencePayload};
 pub use native_player::{NativePlayer, PlayerReport};

@@ -52,6 +52,8 @@ pub(crate) fn shared_client() -> reqwest::Client {
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(20))
                 .timeout(std::time::Duration::from_secs(60))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("shared http client builds")
         })

@@ -254,14 +254,7 @@ pub async fn resolve_developer_token(state: &AppState) -> Result<String, String>
             }
         }
     }
-    let http = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .read_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let token = apple_music_core::token::fetch_web_player_token(&http)
+    let token = apple_music_core::token::fetch_web_player_token(shared_http())
         .await
         .map_err(|e| {
             format!(
@@ -726,7 +719,7 @@ async fn resolve_motion_variants(ma: &mut apple_music_core::models::MotionArtwor
 /// [`pick_hls_variant`] choice — a single media playlist URL. Non-master
 /// playlists and any network/HTTP trouble yield `None`.
 async fn resolve_hls_variant(url: &str) -> Option<String> {
-    let text = reqwest::Client::new()
+    let text = shared_http()
         .get(url)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -1389,8 +1382,8 @@ pub async fn play_catalog_id(
                 state
                     .native
                     .start_cached(catalog_id.to_string(), meta.clone(), play_gen)?;
-                // Prefetch the next few tracks into PCM files on disk.
-                prefetch_ids(state, state.native.upcoming(3)).await;
+                // Prefetch the next 2 tracks (serialized, one at a time) into PCM files on disk.
+                prefetch_ids(state, state.native.upcoming(2)).await;
                 return Ok(meta.title.clone().unwrap_or_else(|| catalog_id.to_string()));
             }
             Err(_) => {
@@ -1422,8 +1415,8 @@ pub async fn play_catalog_id(
     state
         .native
         .start_ready(catalog_id.to_string(), meta.clone(), prog, play_gen)?;
-    // Prefetch the next few tracks into PCM files on disk.
-    prefetch_ids(state, state.native.upcoming(3)).await;
+    // Prefetch the next 2 tracks (serialized, one at a time) into PCM files on disk.
+    prefetch_ids(state, state.native.upcoming(2)).await;
     Ok(meta.title.clone().unwrap_or_else(|| catalog_id.to_string()))
 }
 
@@ -1472,7 +1465,7 @@ async fn try_play_download(req: &PlayReq<'_>, catalog_id: &str) -> Result<Option
     req.state
         .native
         .start_file(entry.id, meta, path, req.play_gen)?;
-    prefetch_ids(req.state, req.state.native.upcoming(3)).await;
+    prefetch_ids(req.state, req.state.native.upcoming(2)).await;
     Ok(Some(title))
 }
 
@@ -1546,7 +1539,7 @@ async fn play_local_file(
     state
         .native
         .start_file(track.id.clone(), meta, track.path, play_gen)?;
-    prefetch_ids(state, state.native.upcoming(3)).await;
+    prefetch_ids(state, state.native.upcoming(2)).await;
     Ok((shown, track.id))
 }
 
@@ -1571,7 +1564,7 @@ async fn play_local_catalog(
         state
             .native
             .start_file(played.clone(), meta, path, play_gen)?;
-        prefetch_ids(state, state.native.upcoming(3)).await;
+        prefetch_ids(state, state.native.upcoming(2)).await;
         return Ok((title, played));
     }
     if am_playback::pcm_cache::is_cached(&item.id) {
@@ -1589,7 +1582,7 @@ async fn play_local_catalog(
             let played = item.id.clone();
             state.native.set_queue(songs.to_vec(), start)?;
             state.native.start_cached(played.clone(), meta, play_gen)?;
-            prefetch_ids(state, state.native.upcoming(3)).await;
+            prefetch_ids(state, state.native.upcoming(2)).await;
             return Ok((title, played));
         }
     }
@@ -2078,10 +2071,23 @@ pub fn clear_discord_presence(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-fn cover_http() -> &'static reqwest::Client {
-    static HTTP: std::sync::LazyLock<reqwest::Client> =
-        std::sync::LazyLock::new(reqwest::Client::new);
+fn shared_http() -> &'static reqwest::Client {
+    static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("shell shared http client builds")
+    });
     &HTTP
+}
+
+fn cover_http() -> &'static reqwest::Client {
+    shared_http()
 }
 
 /// Queue catalog or library song ids. Already-saved ids are skipped.

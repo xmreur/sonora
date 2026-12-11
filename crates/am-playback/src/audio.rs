@@ -3,7 +3,7 @@
 //! Single-track engine: each play call replaces the queue with one song.
 
 use crate::error::{PlaybackError, Result};
-use std::io::Cursor;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,9 +12,63 @@ use std::time::{Duration, Instant};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, Track, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
+
+/// Zero-copy `MediaSource` backed by a prefix `0..len` of an `Arc<Vec<u8>>`.
+/// Eliminates the quadratic `bytes.to_vec()` copies when `PrefixDecoder`
+/// re-probes a growing decrypted m4a buffer per chunklet.
+struct ArcSliceSource {
+    buf: Arc<Vec<u8>>,
+    len: usize,
+    pos: usize,
+}
+
+impl ArcSliceSource {
+    fn new(buf: Arc<Vec<u8>>, len: usize) -> Self {
+        let len = len.min(buf.len());
+        Self { buf, len, pos: 0 }
+    }
+}
+
+impl Read for ArcSliceSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let avail = &self.buf[self.pos..self.len];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Seek for ArcSliceSource {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let base: i64 = match style {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(off) => self.len as i64 + off,
+            SeekFrom::Current(off) => self.pos as i64 + off,
+        };
+        if base < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        self.pos = (base as usize).min(self.len);
+        Ok(self.pos as u64)
+    }
+}
+
+impl MediaSource for ArcSliceSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len as u64)
+    }
+}
 
 /// True only while the output callback is alive, the player is unpaused,
 /// and either the mixer still has samples or a progressive track is allowed
@@ -63,16 +117,22 @@ pub fn decode_each(
     bytes: &[u8],
     f: &mut impl FnMut(&[f32]) -> Result<()>,
 ) -> Result<(u32, u16, u64)> {
-    let (mut format, track_id, rate, channels, mut decoder) = open_decoder(bytes, Some("m4a"))?;
+    let opened = open_decoder(bytes, Some("m4a"))?;
+    decode_opened(opened, f)
+}
 
+fn decode_opened(
+    (mut format, track_id, rate, channels, mut decoder): OpenedDecoder,
+    f: &mut impl FnMut(&[f32]) -> Result<()>,
+) -> Result<(u32, u16, u64)> {
     let mut samples = 0u64;
+    let mut tmp: Vec<f32> = Vec::new();
     while let Ok(Some(packet)) = format.next_packet() {
         if packet.track_id != track_id {
             continue;
         }
         match decoder.decode(&packet) {
             Ok(buf) => {
-                let mut tmp: Vec<f32> = Vec::new();
                 tmp.resize(buf.samples_interleaved(), 0.0);
                 buf.copy_to_slice_interleaved(&mut tmp);
                 samples += tmp.len() as u64;
@@ -97,14 +157,14 @@ type OpenedDecoder = (
 );
 
 fn open_decoder(bytes: &[u8], ext: Option<&str>) -> Result<OpenedDecoder> {
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::formats::probe::Hint;
-    use symphonia::core::formats::{FormatOptions, TrackType};
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
+    let buf = Arc::new(bytes.to_vec());
+    let len = buf.len();
+    open_decoder_shared(buf, len, ext)
+}
 
-    let cursor = Cursor::new(bytes.to_vec());
-    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+fn open_decoder_shared(buf: Arc<Vec<u8>>, len: usize, ext: Option<&str>) -> Result<OpenedDecoder> {
+    let source = ArcSliceSource::new(buf, len);
+    let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext {
         hint.with_extension(ext);
@@ -348,7 +408,13 @@ pub struct PrefixDecoder {
 
 impl PrefixDecoder {
     pub fn new(prefix: &[u8]) -> Result<Self> {
-        let (_, track_id, rate, channels, decoder) = open_decoder(prefix, None)?;
+        let buf = Arc::new(prefix.to_vec());
+        let len = buf.len();
+        Self::new_shared(buf, len)
+    }
+
+    pub fn new_shared(buf: Arc<Vec<u8>>, len: usize) -> Result<Self> {
+        let (_, track_id, rate, channels, decoder) = open_decoder_shared(buf, len, None)?;
         Ok(Self {
             track_id,
             rate,
@@ -369,7 +435,14 @@ impl PrefixDecoder {
     /// Decode only the packets beyond those already fed. Returns the fresh
     /// interleaved f32 tail + its duration; empty means "nothing new yet".
     pub fn decode_new(&mut self, prefix: &[u8]) -> Result<(Vec<f32>, u64)> {
-        let (mut format, track_id, rate, channels, _) = open_decoder(prefix, None)?;
+        let buf = Arc::new(prefix.to_vec());
+        let len = buf.len();
+        self.decode_new_shared(buf, len)
+    }
+
+    /// Zero-copy variant of [`Self::decode_new`] reading `0..len` of `buf`.
+    pub fn decode_new_shared(&mut self, buf: Arc<Vec<u8>>, len: usize) -> Result<(Vec<f32>, u64)> {
+        let (mut format, track_id, rate, channels, _) = open_decoder_shared(buf, len, None)?;
         if track_id != self.track_id || rate != self.rate || channels != self.channels {
             return Err(PlaybackError::Decode("track changed mid-stream".into()));
         }
@@ -485,9 +558,13 @@ struct ProgState {
     /// Cumulative end-frame per chunk, parallel to `cum_ms`. Exact, so a
     /// file seek does not drift the way millisecond rounding would.
     cum_frames: Vec<u64>,
-    /// Part (or finished) PCM file. `None` for local files, which keep
-    /// every chunklet because nothing on disk can satisfy a backward seek.
+    /// Part (or finished) PCM file. `None` for local/downloaded files, which
+    /// satisfy backward seeks through `FileDecoder::seek_ms` (`drop_played`).
     part: Option<PartPlay>,
+    /// True for disk-backed local/downloaded files: played chunklets can be
+    /// dropped as the mixer drains them because backward seek re-seeks the
+    /// source file on disk instead of holding the whole decoded song in RAM.
+    drop_played: bool,
     /// Set while a file-backed source is queued ahead of `chunks`.
     gap: Option<Gap>,
     /// Index into `chunks` of the current queue head.
@@ -599,10 +676,11 @@ impl ProgState {
         idx.min(last)
     }
 
-    /// Drop PCM the mixer has finished, once the part file can serve a
-    /// later seek. The playing chunklet and anything still queued stay.
+    /// Drop PCM the mixer has finished, once either the part file or the
+    /// disk-backed `FileDecoder` (`drop_played`) can serve a later backward
+    /// seek. The playing chunklet and anything still queued stay.
     fn release_played(&mut self, remaining: usize) {
-        if self.part.is_none() || self.chunks.is_empty() {
+        if (self.part.is_none() && !self.drop_played) || self.chunks.is_empty() {
             return;
         }
         let live = self.live_index(remaining);
@@ -1090,6 +1168,23 @@ pub struct Retention {
     pub pending: usize,
 }
 
+/// Configure Linux glibc malloc before threads spawn: cap arenas to 2
+/// (default is 8 * nproc = 128 on a 16-core box) and lower mmap/trim
+/// thresholds so freed multi-hundred-KB audio/image/video buffers return
+/// physical pages to the OS immediately. No-op off glibc-Linux.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: mallopt with documented M_* constants touches only glibc's
+        // allocator parameters; safe at startup before threads spawn.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+        }
+    }
+}
+
 /// Return freed heap pages to the OS (glibc arenas otherwise hold freed
 /// blocks indefinitely, which reads as ever-growing RSS). No-op when there
 /// is nothing to release, and a no-op stub off glibc-Linux.
@@ -1244,6 +1339,7 @@ impl NativeEngine {
             cum_ms: vec![duration_ms],
             cum_frames: vec![frames],
             part: None,
+            drop_played: false,
             gap: None,
             base: 0,
             appended: 1,
@@ -1299,6 +1395,7 @@ impl NativeEngine {
             if let Some(Current::Prog(p)) = current.as_mut() {
                 let dur = p.cum_ms.first().copied().unwrap_or(0);
                 p.origin_ms = origin_ms;
+                p.drop_played = true;
                 if let Some(end) = p.cum_ms.first_mut() {
                     *end = origin_ms + dur;
                 }
@@ -1385,15 +1482,15 @@ impl NativeEngine {
     /// decode — which froze song changes behind `claim_and_silence`/
     /// `begin_loading` (the "new song stuck at 0:00 paused" bug).
     /// NOTE: blocking; callers run this on a blocking thread.
-    pub fn prime_file(track_id: String, bytes: &[u8]) -> Result<u64> {
+    pub fn prime_file(track_id: String, bytes: Vec<u8>) -> Result<u64> {
         if let Some(ms) = crate::pcm_cache::duration_ms(&track_id) {
             return Ok(ms);
         }
-        // Probe for the format first (headers only, cheap) so the streaming
-        // writer exists before the first packet decodes.
-        let (_, _, rate, channels, _) = open_decoder(bytes, Some("m4a"))?;
-        let mut writer = crate::pcm_cache::PartWriter::create(&track_id, 0, rate, channels)?;
-        let result = decode_each(bytes, &mut |buf: &[f32]| writer.append(buf));
+        let len = bytes.len();
+        let opened = open_decoder_shared(Arc::new(bytes), len, Some("m4a"))?;
+        let (_, _, rate, channels, _) = &opened;
+        let mut writer = crate::pcm_cache::PartWriter::create(&track_id, 0, *rate, *channels)?;
+        let result = decode_opened(opened, &mut |buf: &[f32]| writer.append(buf));
         match result {
             Ok((_, _, duration_ms)) => {
                 writer.finish()?;
@@ -1832,6 +1929,7 @@ mod tests {
             cum_ms: vec![10_000, 21_000, 33_000],
             cum_frames: vec![100, 210, 330],
             part: None,
+            drop_played: false,
             gap: None,
             base: 1,
             appended: 2,
@@ -1870,6 +1968,7 @@ mod tests {
                 rate: 8_000,
                 channels: 1,
             }),
+            drop_played: false,
             gap: None,
             base: 0,
             appended: 4,
@@ -1886,10 +1985,18 @@ mod tests {
         // The timeline used by seek is still the whole song.
         assert_eq!(prog.locate(0), Some((0, 0)));
         assert_eq!(prog.cum_frames.len(), 4);
-        // No part file: nothing to seek back into, so the PCM stays.
+        // No part file and drop_played=false: nothing to seek back into, so the PCM stays.
         prog.part = None;
         prog.release_played(0);
         assert_eq!(prog.chunks.len(), 1);
+        // Disk-backed file playback (drop_played=true) drops played chunks even without a part file.
+        prog.chunks.push(chunk(5));
+        prog.appended = 5;
+        prog.drop_played = true;
+        prog.release_played(1);
+        assert_eq!(prog.dropped, 4);
+        assert_eq!(prog.chunks.len(), 1);
+        assert_eq!(prog.chunks[0].pcm[0], 5);
     }
 
     #[test]
@@ -2164,8 +2271,20 @@ mod tests {
     }
 
     #[test]
+    fn prefix_decoder_shared_matches_oneshot() {
+        let wav = Arc::new(multi_wav());
+        let len = wav.len();
+        let (all, _, _, _) = decode_mem(&wav).expect("one-shot wav decode");
+        let mut d = PrefixDecoder::new_shared(Arc::clone(&wav), len).expect("probes");
+        let (fresh, _) = d.decode_new_shared(Arc::clone(&wav), len).expect("decodes");
+        assert_eq!(fresh, all);
+        assert_eq!(Arc::strong_count(&wav), 1, "decoder drops its Arc handle");
+    }
+
+    #[test]
     fn trim_allocator_does_not_panic() {
         // Releases reclaimable heap pages (glibc-Linux) or no-ops elsewhere.
+        tune_allocator();
         trim_allocator();
     }
 }

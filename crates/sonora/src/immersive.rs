@@ -679,16 +679,10 @@ fn immersive_rects(
     }
 }
 
-/// Quantise an animating font size to whole pixels.
-///
-/// egui caches text layout and glyphs per *exact* pixel size, so a size that
-/// changes every frame (36→22 over a transition) misses both caches, re-runs
-/// layout, rasterises new glyphs into the atlas and uploads it — measured at
-/// ~6 ms per frame, enough to drop a 120 Hz view to 80. Whole-pixel steps are
-/// invisible at these sizes and cut the ramp to the 15 sizes the warm-up
-/// pre-rasterises.
+/// Quantise an animating font size to 2 px steps so blended transitions
+/// add at most 8 sizes to egui's permanent font atlas instead of 15.
 fn qfont(size: f32) -> f32 {
-    size.round()
+    (size / 2.0).round() * 2.0
 }
 
 fn smooth01(k: f32) -> f32 {
@@ -985,10 +979,34 @@ impl SonoraApp {
 
     // -- classic fullscreen --------------------------------------------------
 
+    /// Whether the fullscreen overlay actually has continuous per-frame
+    /// animation running right now. When paused on a static/frozen frame,
+    /// skipping continuous repaints avoids spinning the GPU/OpenGL driver
+    /// at monitor refresh rate.
+    pub fn fullscreen_needs_repaint(&self) -> bool {
+        if self.fs.tween.is_some()
+            || self.fs.blend_prev.is_some()
+            || (self.fs.blend_mix > 0.001 && self.fs.blend_mix < 0.999)
+        {
+            return true;
+        }
+        let playing = self.player.clock.is_playing();
+        if !playing && !self.player.play.loading {
+            return false;
+        }
+        if !self.settings.immersive {
+            return playing && self.fs_lyrics_open();
+        }
+        matches!(
+            self.settings.im_bg,
+            ImBg::Dynamic | ImBg::DynamicBlended | ImBg::Flow
+        ) || (playing && self.fs_lyrics_open())
+    }
+
     fn render_classic(&mut self, ui: &mut egui::Ui, full: Rect, tweening: bool) {
         let art = self.fs_art();
         let art_fallback = self.current_art_local();
-        self.fs_note_palette(ui, art.as_deref(), 600);
+        self.fs_note_palette(ui, art.as_deref(), crate::artwork::DYN_PIXEL_SIZE);
 
         // Ambient radial glow (old `radial-gradient(120% 100% at 50% 0%)`,
         // approximated as a vertical ambient→bg ramp).
@@ -1134,7 +1152,7 @@ impl SonoraApp {
     fn render_immersive(&mut self, ui: &mut egui::Ui, full: Rect, animating: bool) {
         let art = self.fs_art();
         let art_fallback = self.current_art_local();
-        self.fs_note_palette(ui, art.as_deref(), 600);
+        self.fs_note_palette(ui, art.as_deref(), crate::artwork::DYN_PIXEL_SIZE);
 
         let bg = self.settings.im_bg;
         let blended = bg == ImBg::DynamicBlended;
@@ -1262,7 +1280,9 @@ impl SonoraApp {
             self.fs.blend_prev = None;
         }
         let mix = self.fs.blend_mix;
-        self.fs_warm_meta(ui, &title, &artist, &album, mix);
+        if blended {
+            self.fs_warm_meta(ui, &title, &artist, &album, mix);
+        }
 
         let normal = immersive_rects(full, split, vertical, show_lyrics, cover_shown);
         let blend = blend_layout(full);
@@ -1575,8 +1595,8 @@ impl SonoraApp {
     /// while the layout is moving. Warming the ramp while nothing animates
     /// keeps the transition itself at the display rate.
     fn fs_warm_meta(&mut self, ui: &egui::Ui, title: &str, artist: &str, album: &str, mix: f32) {
-        const STEPS: u8 = 15; // 36→22 px inclusive
-                              // Never compete with the animation this is meant to smooth.
+        const STEPS: u8 = 8; // 36→22 px in 2 px quantized steps
+                             // Never compete with the animation this is meant to smooth.
         if mix > 0.001 && mix < 0.999 {
             return;
         }

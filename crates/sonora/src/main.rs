@@ -7,6 +7,9 @@ use eframe::egui;
 const ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
 fn main() -> eframe::Result {
+    // Tune glibc malloc arenas/mmap thresholds before any thread (Tokio,
+    // eframe, GStreamer) spawns so freed buffers return to the OS.
+    shell::tune_allocator();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let options = eframe::NativeOptions {

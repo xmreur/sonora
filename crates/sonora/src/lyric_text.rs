@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use ab_glyph::{point, Font, FontVec, OutlinedGlyph, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, OutlinedGlyph, PxScale, ScaleFont};
 use egui::epaint::{Color32, ColorImage};
 use egui::{Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 
@@ -21,17 +21,14 @@ use egui::{Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 const SUPERSAMPLE: u32 = 4;
 
 struct FontSlot {
-    font: Option<FontVec>,
+    font: Option<FontRef<'static>>,
 }
 
 static FONT: OnceLock<FontSlot> = OnceLock::new();
 
-fn font() -> Option<&'static FontVec> {
+fn font() -> Option<&'static FontRef<'static>> {
     FONT.get_or_init(|| FontSlot {
-        font: crate::fonts::lyric_bytes().and_then(|bytes| {
-            let bytes = bytes.to_vec();
-            FontVec::try_from_vec(bytes).ok()
-        }),
+        font: crate::fonts::lyric_bytes().and_then(|bytes| FontRef::try_from_slice(bytes).ok()),
     })
     .font
     .as_ref()
@@ -74,6 +71,16 @@ static CACHE: std::sync::LazyLock<Mutex<LyricCache>> = std::sync::LazyLock::new(
 
 fn cache() -> std::sync::MutexGuard<'static, LyricCache> {
     CACHE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Drop cached supersampled lyric glyph textures (e.g. when leaving the
+/// lyrics/fullscreen surfaces or hiding to tray).
+pub fn clear_cache() {
+    let mut guard = cache();
+    if !guard.map.is_empty() {
+        guard.map.clear();
+        guard.map.shrink_to_fit();
+    }
 }
 
 /// Layout size of `text` at `pt` points, matching [`paint`].
@@ -230,13 +237,13 @@ fn layout_size(text: &str, pt: f32, ppp: f32) -> Option<Vec2> {
 /// `PxScale` is the ascender-to-descender box, not the em. egui sizes are
 /// em sizes, so a raw `PxScale::from(pt)` draws a smaller glyph than the
 /// same point size in the rest of the UI.
-fn em_scale(font: &FontVec, px_per_em: f32) -> PxScale {
+fn em_scale(font: &FontRef<'_>, px_per_em: f32) -> PxScale {
     let upem = font.units_per_em().unwrap_or(1000.0).max(1.0);
     let height = font.height_unscaled().max(1.0);
     PxScale::from(px_per_em * height / upem)
 }
 
-fn line_metrics(font: &FontVec, text: &str, scale: PxScale) -> (f32, f32) {
+fn line_metrics(font: &FontRef<'_>, text: &str, scale: PxScale) -> (f32, f32) {
     let scaled = font.as_scaled(scale);
     let mut pen = 0.0f32;
     let mut prev = None;
@@ -306,7 +313,7 @@ pub fn raster(
         .saturating_add(SUPERSAMPLE)
         .next_multiple_of(SUPERSAMPLE)
         .max(SUPERSAMPLE);
-    let mut coverage = vec![0.0f32; (hi_w as usize) * (hi_h as usize)];
+    let mut coverage = vec![0u8; (hi_w as usize) * (hi_h as usize)];
     for outline in &outlined {
         let bounds = outline.px_bounds();
         let ox = (bounds.min.x + origin_x).floor() as i32;
@@ -316,8 +323,9 @@ pub fn raster(
             let py = oy + y as i32;
             if px >= 0 && py >= 0 && (px as u32) < hi_w && (py as u32) < hi_h {
                 let i = (py as u32 * hi_w + px as u32) as usize;
-                if c > coverage[i] {
-                    coverage[i] = c;
+                let q = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                if q > coverage[i] {
+                    coverage[i] = q;
                 }
             }
         });
@@ -340,10 +348,11 @@ pub fn raster(
                 for sx in 0..SUPERSAMPLE {
                     let hx = ox * SUPERSAMPLE + sx;
                     let hy = oy * SUPERSAMPLE + sy;
-                    let cov = coverage[(hy * hi_w + hx) as usize];
-                    if cov <= 0.0 {
+                    let cov_u8 = coverage[(hy * hi_w + hx) as usize];
+                    if cov_u8 == 0 {
                         continue;
                     }
+                    let cov = cov_u8 as f32 / 255.0;
                     let sample_x = hx as f32 + 0.5;
                     let along = sample_x - origin_x;
                     let color = match edge {
