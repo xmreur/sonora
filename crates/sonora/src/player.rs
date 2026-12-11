@@ -228,10 +228,17 @@ const BACKWARD_TOLERANCE_MS: f64 = 800.0;
 /// Identical reported positions for this long while playing → the
 /// decoder stalled; freeze the anchor instead of running away.
 const STALL_FREEZE_MS: Duration = Duration::from_millis(1500);
-/// Reports disagreeing with a fresh local seek by more than this are the
-/// player still catching up — ignored until it does.
-const SEEK_CATCHUP_MS: Duration = Duration::from_secs(3);
-const SEEK_CATCHUP_TOLERANCE: f64 = 1500.0;
+/// A seek counts as landed once a report reaches the target (or passes
+/// it in the seek direction). Small slack covers poll jitter.
+const SEEK_REACH_MS: f64 = 250.0;
+/// After the backend confirms a seek, wait this long for a report at the
+/// target before trusting the player's actual position. A successful seek
+/// normally lands on the next poll; this covers a no-op seek (one issued
+/// while a track is still loading).
+const SEEK_SETTLE_GRACE: Duration = Duration::from_millis(1500);
+/// Hard cap on a pending seek. The backend's own wait is 30s; a reply that
+/// never arrives must not freeze the bar forever.
+const SEEK_PENDING_MAX: Duration = Duration::from_secs(35);
 /// Local-file reports track the demuxer closely; letting the wall clock run
 /// this far ahead of them makes the readout drift past the audio.
 const TIGHT_SYNC_LAG_MS: f64 = 300.0;
@@ -264,6 +271,18 @@ pub struct PosClock {
     /// the target are the player still catching up.
     seek_stamp: Instant,
     seek_target: f64,
+    /// Last reported position when the seek went out: tells a stale
+    /// report on the far side of the target from the landing report.
+    seek_from: f64,
+    /// A local seek is still in flight. The clock stays pinned at the
+    /// target and disagreeing reports are ignored — for as long as the
+    /// backend is still decoding toward it, not a fixed 3s window.
+    seek_pending: bool,
+    /// When the backend answered the seek; after a short grace the bar
+    /// follows the player again even if no report matched the target.
+    seek_confirm_at: Option<Instant>,
+    /// The backend rejected the seek: adopt the next report verbatim.
+    seek_abort: bool,
     /// Previous reported position, for stall detection (old
     /// `prevPollPos`/`lastSamePollAt`).
     prev_poll_pos: Option<f64>,
@@ -288,6 +307,10 @@ impl Default for PosClock {
             // like a catch-up case.
             seek_stamp: now - Duration::from_secs(60),
             seek_target: 0.0,
+            seek_from: 0.0,
+            seek_pending: false,
+            seek_confirm_at: None,
+            seek_abort: false,
             prev_poll_pos: None,
             last_same_poll_at: None,
             tight_sync: false,
@@ -304,6 +327,14 @@ impl PosClock {
     }
 
     fn est_at(&self, now: Instant) -> f64 {
+        // A seek the backend has not landed yet keeps the readout at the
+        // target, however long the decoder takes to get there.
+        if self.seek_pending {
+            return match self.duration {
+                0 => self.seek_target,
+                dur => self.seek_target.min(dur as f64),
+            };
+        }
         if !self.playing {
             return self.anchor_pos;
         }
@@ -323,15 +354,43 @@ impl PosClock {
         self.duration
     }
 
-    /// A local seek landed: pin the anchor there (old `markSeek`) and
-    /// arm the catch-up guard so stale pre-seek reports are ignored.
+    /// A local seek went out: pin the readout at the target (old
+    /// `markSeek`) and stay there until the player reports it has caught
+    /// up — no fixed catch-up window, however long the backend needs to
+    /// decode toward a far target.
     pub fn mark_seek(&mut self, position_ms: u64) {
         let now = Instant::now();
         self.seek_stamp = now;
         self.seek_target = position_ms as f64;
+        // The raw report the user is seeking away from (not the pin of a
+        // superseded seek) tells which side a stale report is on.
+        self.seek_from = self.prev_poll_pos.unwrap_or(self.anchor_pos);
+        self.seek_pending = true;
+        self.seek_confirm_at = None;
+        self.seek_abort = false;
         self.anchor_pos = position_ms as f64;
         self.anchor_at = now;
         self.last_same_poll_at = None;
+    }
+
+    /// The backend finished the seek. Reports still show the old region
+    /// for a moment; keep the target pinned until one lands on it, but
+    /// fall back to the real position after a short grace (a no-op seek,
+    /// e.g. one issued while the track is still loading).
+    pub fn confirm_seek(&mut self) {
+        if self.seek_pending {
+            self.seek_confirm_at = Some(Instant::now());
+        }
+    }
+
+    /// The backend rejected the seek: stop pinning and adopt the next
+    /// report verbatim.
+    pub fn abort_seek(&mut self) {
+        if self.seek_pending {
+            self.seek_pending = false;
+            self.seek_confirm_at = None;
+            self.seek_abort = true;
+        }
     }
 
     /// Seed from a restored session position (no report yet): paused
@@ -343,6 +402,9 @@ impl PosClock {
         self.playing = false;
         self.duration = duration;
         self.prev_poll_pos = Some(position_ms as f64);
+        self.seek_pending = false;
+        self.seek_confirm_at = None;
+        self.seek_abort = false;
     }
 
     /// A play/jump request just went out (old `applyQueueJumpUI` +
@@ -359,6 +421,9 @@ impl PosClock {
         self.play_stamp = now;
         self.prev_poll_pos = Some(0.0);
         self.last_same_poll_at = None;
+        self.seek_pending = false;
+        self.seek_confirm_at = None;
+        self.seek_abort = false;
     }
 
     /// Since the last local seek — the collapse detector wants no seek
@@ -380,6 +445,9 @@ impl PosClock {
         self.prev_poll_pos = Some(position_ms as f64);
         self.playing = playing;
         self.duration = duration;
+        self.seek_pending = false;
+        self.seek_confirm_at = None;
+        self.seek_abort = false;
     }
 
     /// One status report (old `noteReport` + its poll-loop pre-checks):
@@ -394,18 +462,59 @@ impl PosClock {
         let pos = position_ms as f64;
 
         if dragging {
+            // The drag owns the readout; a seek from before it is moot
+            // (releasing the slider issues a fresh one).
+            self.seek_pending = false;
+            self.seek_confirm_at = None;
+            self.seek_abort = false;
             self.anchor_pos = pos;
             self.anchor_at = now;
             self.prev_poll_pos = Some(pos);
             return;
         }
 
-        // Player hasn't caught up to a local seek yet (old poll
-        // pre-check): the reports still show the old region.
-        if now < self.seek_stamp + SEEK_CATCHUP_MS
-            && (pos - self.seek_target).abs() > SEEK_CATCHUP_TOLERANCE
-        {
-            self.prev_poll_pos = Some(pos);
+        // A local seek is in flight or just answered: reports still show
+        // the old region while the backend decodes toward the target.
+        // Stay pinned until one lands near it; once the backend answered,
+        // a short grace covers no-op seeks, and the hard cap keeps a
+        // never-answering call from freezing the bar forever.
+        if self.seek_abort {
+            self.seek_abort = false;
+            self.seek_pending = false;
+            self.seek_confirm_at = None;
+            self.adopt_report(pos, playing, now);
+            return;
+        }
+        if self.seek_pending {
+            // Stale reports sit on the near side of the target (where the
+            // player still is); a landing report reached or passed it.
+            // Merely being near the target is not enough: a 1s forward
+            // seek's stale report is within tolerance and used to snap
+            // the readout backwards.
+            let landed = if self.seek_target >= self.seek_from {
+                pos >= self.seek_target - SEEK_REACH_MS
+            } else {
+                pos <= self.seek_target + SEEK_REACH_MS
+            };
+            let settled = self
+                .seek_confirm_at
+                .is_some_and(|at| now >= at + SEEK_SETTLE_GRACE)
+                || now >= self.seek_stamp + SEEK_PENDING_MAX;
+            if landed {
+                self.seek_pending = false;
+                self.seek_confirm_at = None;
+                self.adopt_report(pos, playing, now);
+                return;
+            }
+            if !settled {
+                self.prev_poll_pos = Some(pos);
+                return;
+            }
+            // The backend answered but the player never reported the
+            // target (a no-op seek while loading): trust the real spot.
+            self.seek_pending = false;
+            self.seek_confirm_at = None;
+            self.adopt_report(pos, playing, now);
             return;
         }
 
@@ -436,6 +545,19 @@ impl PosClock {
         self.note_core(pos, playing, now);
         self.playing = playing;
         self.prev_poll_pos = Some(pos);
+    }
+
+    /// Take a report as the new anchor without the monotonic guards:
+    /// used when a seek has just landed (or failed) and the reported
+    /// position is the truth.
+    fn adopt_report(&mut self, pos: f64, playing: bool, now: Instant) {
+        self.anchor_pos = pos;
+        self.anchor_at = now;
+        self.playing = playing;
+        self.prev_poll_pos = Some(pos);
+        self.last_same_poll_at = None;
+        self.play_stamp = now;
+        self.had_forward = true;
     }
 
     /// The anchor maintenance rules (old `noteReport` body).
@@ -473,7 +595,9 @@ impl PosClock {
                 // flight: external restart (OS previous past ~3s) or an
                 // OS seek-back. Follow it — without this every later
                 // report also looks "backward" and the display freezes.
-                if self.had_forward && now > self.seek_stamp + SEEK_CATCHUP_MS && pos < est - 2500.0
+                if self.had_forward
+                    && now > self.seek_stamp + SEEK_SETTLE_GRACE
+                    && pos < est - 2500.0
                 {
                     self.anchor_pos = pos;
                     self.anchor_at = now;
@@ -638,6 +762,9 @@ pub struct PlayerUi {
     pub mix_vis: MixVisualState,
     /// Last time the <400 MB RSS pressure guard checked `/proc/self/statm`.
     last_rss_check: Instant,
+    /// In-flight local seek. The clock stays pinned at the target until
+    /// this answers and a report lands (or the settle grace expires).
+    seek: Pending<()>,
     /// In-flight radio fill (fetch → append as autoplay entries).
     radio: Pending<RadioFill>,
     status: Pending<PlayerReport>,
@@ -729,6 +856,7 @@ impl Default for PlayerUi {
             transition_armed_for: None,
             mix_vis: MixVisualState::default(),
             last_rss_check: Instant::now(),
+            seek: Pending::default(),
             radio: Pending::default(),
             status: Pending::default(),
             last_poll: Instant::now(),
@@ -898,6 +1026,20 @@ impl SonoraApp {
             }
             // Cache miss or superseded — fall back silently to normal `on_track_end`.
             self.log_dbg(format!("transition fallback: {err}"));
+        }
+        // A seek answers when the backend has actually landed (or given
+        // up): release the clock's pin then, not on a fixed timer.
+        let seek_was_busy = self.player.seek.busy();
+        self.player.seek.poll();
+        if seek_was_busy && !self.player.seek.busy() {
+            if let Some(err) = self.player.seek.error.take() {
+                self.player.clock.abort_seek();
+                self.set_status(crate::backend::friendly_error(&err));
+                self.log(format!("seek: {err}"));
+            } else {
+                self.player.seek.value.take();
+                self.player.clock.confirm_seek();
+            }
         }
         if let Some(out) = self.player.play.value.take() {
             self.adopt_played_id(out);
@@ -2482,14 +2624,18 @@ impl SonoraApp {
             return;
         }
         // Local seek: the clock jumps now (old markSeek), reports catch
-        // up behind it.
+        // up behind it. The call is tracked so the clock can hold the
+        // target through a long decode instead of a fixed 3s window.
         self.player.clock.mark_seek(position_ms);
         self.player.transition_armed_for = None;
         self.player.mix_vis.reset();
         let state = self.backend.state.clone();
-        self.backend.fire(ctx, "seek", async move {
-            shell::commands::player_seek(&state, position_ms).await
+        let rx = self.backend.call(ctx, async move {
+            shell::commands::player_seek(&state, position_ms)
+                .await
+                .map(|_| ())
         });
+        self.player.seek.start(rx);
         self.sync_jam_playback(None, Some(position_ms));
     }
 
@@ -2853,6 +2999,58 @@ pub(crate) mod tests {
         // Caught up → adopted.
         c.note(50_200, true, false, 100_000);
         assert!(c.est() >= 50_150);
+    }
+
+    #[test]
+    fn small_forward_seek_does_not_adopt_the_old_position() {
+        let mut c = PosClock::default();
+        c.on_track_change(5_000, 100_000, true);
+        c.mark_seek(6_000);
+        // The pre-seek report is on the wrong side of the target: the
+        // readout must not snap back to it.
+        c.note(5_400, true, false, 100_000);
+        assert!((c.est() as i64 - 6_000).abs() < 50);
+        c.note(6_050, true, false, 100_000);
+        assert!(c.est() >= 6_000);
+    }
+
+    #[test]
+    fn pending_seek_holds_past_the_old_catchup_window() {
+        let mut c = PosClock::default();
+        c.on_track_change(5_000, 240_000, true);
+        c.mark_seek(180_000);
+        // A far streaming seek can spend well over the old 3s window
+        // decoding; the readout must stay on the target meanwhile.
+        c.seek_stamp = Instant::now() - Duration::from_secs(10);
+        c.note(9_000, true, false, 240_000);
+        assert!((c.est() as i64 - 180_000).abs() < 50);
+        c.note(180_100, true, false, 240_000);
+        assert!(c.est() >= 180_050);
+    }
+
+    #[test]
+    fn confirmed_seek_settles_without_a_matching_report() {
+        let mut c = PosClock::default();
+        c.on_track_change(5_000, 240_000, true);
+        c.mark_seek(180_000);
+        c.confirm_seek();
+        // Still pinned while the reports catch up.
+        c.note(5_100, true, false, 240_000);
+        assert!((c.est() as i64 - 180_000).abs() < 50);
+        // Grace elapsed (the seek was a no-op): trust the real position.
+        c.seek_confirm_at = Some(Instant::now() - SEEK_SETTLE_GRACE - Duration::from_millis(10));
+        c.note(5_200, true, false, 240_000);
+        assert!((c.est() as i64 - 5_200).abs() < 200);
+    }
+
+    #[test]
+    fn aborted_seek_adopts_the_next_report() {
+        let mut c = PosClock::default();
+        c.on_track_change(90_000, 240_000, true);
+        c.mark_seek(10_000);
+        c.abort_seek();
+        c.note(90_050, true, false, 240_000);
+        assert!((c.est() as i64 - 90_050).abs() < 200);
     }
 
     #[test]

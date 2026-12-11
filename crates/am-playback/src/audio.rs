@@ -1813,6 +1813,66 @@ impl NativeEngine {
         }
     }
 
+    /// Record a decoded chunklet in the timeline without queueing it.
+    /// Streaming seeks past the decoded span use this to race the decoder
+    /// to the target: the playing queue keeps its current length, so the
+    /// backpressure cap sees nothing to wait for, and the seek landing
+    /// appends the tail from the target chunk. If the seek never lands
+    /// (timeout / a newer seek), [`Self::flush_held`] queues the tail so
+    /// playback still has the missing audio.
+    pub fn append_chunk_held(
+        &self,
+        track_id: &str,
+        gen: u64,
+        chunk: std::sync::Arc<Decoded>,
+    ) -> Result<()> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| PlaybackError::Audio("lock".into()))?;
+        let queued = st.primary.len();
+        match st.current.as_mut() {
+            Some(Current::Prog(p)) if p.id == track_id && p.gen == gen => {
+                let end = p.decoded_span_ms() + chunk.duration_ms;
+                let frames = chunk.pcm.len() as u64 / chunk.channels.max(1) as u64;
+                let end_frame = p.cum_frames.last().copied().unwrap_or(0) + frames;
+                p.energies.push(rms_i16(&chunk.pcm));
+                p.chunks.push(chunk);
+                p.cum_ms.push(end);
+                p.cum_frames.push(end_frame);
+                p.release_played(queued);
+                Ok(())
+            }
+            _ => Err(PlaybackError::Audio("stale pipeline chunk dropped".into())),
+        }
+    }
+
+    /// Queue every decoded-but-unqueued chunklet at the tail. No-op when
+    /// the mixer already holds the whole decoded timeline.
+    pub fn flush_held(&self, track_id: &str, gen: u64) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let fade = st.primary_fade.clone();
+        let EngineState {
+            primary, current, ..
+        } = &mut *st;
+        let Some(Current::Prog(p)) = current.as_mut() else {
+            return;
+        };
+        if p.id != track_id || p.gen != gen {
+            return;
+        }
+        while p.base + p.appended < p.dropped + p.chunks.len() {
+            let idx = (p.base + p.appended).saturating_sub(p.dropped);
+            let Some(chunk) = p.chunks.get(idx) else {
+                break;
+            };
+            primary.append(Self::source_for(chunk, 0, fade.clone()));
+            p.appended += 1;
+        }
+    }
+
     /// Mark all chunklets appended (end-of-track detection enabled).
     pub fn finish_chunks(&self, track_id: &str, gen: u64) -> Result<()> {
         let mut st = self

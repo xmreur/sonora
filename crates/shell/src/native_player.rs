@@ -211,6 +211,12 @@ struct Inner {
     /// Wakes a local-file producer parked at EOF when either `file_seek_gen`
     /// or `pipe_gen` advances.
     file_wake: (Mutex<()>, Condvar),
+    /// Progressive stream: the decrypt pipeline is racing the decoder to
+    /// `seek_target` and holding pre-target chunklets out of the mixer.
+    seek_pending: AtomicBool,
+    seek_target: AtomicU64,
+    /// Last seek owns the wait. Older calls must not clear a newer target.
+    seek_gen: AtomicU64,
 }
 
 impl Inner {
@@ -255,6 +261,9 @@ impl NativePlayer {
                 file_seek_gen: AtomicU64::new(0),
                 file_seek_ms: AtomicU64::new(0),
                 file_wake: (Mutex::new(()), Condvar::new()),
+                seek_pending: AtomicBool::new(false),
+                seek_target: AtomicU64::new(0),
+                seek_gen: AtomicU64::new(0),
             })),
         }
     }
@@ -540,6 +549,9 @@ impl NativePlayer {
     fn silence_engine(&self, inner: &Inner) {
         inner.pipe_gen.fetch_add(1, Ordering::AcqRel);
         inner.wake_file();
+        // Retire any in-flight seek wait with the pipeline it belonged to.
+        inner.seek_gen.fetch_add(1, Ordering::AcqRel);
+        inner.seek_pending.store(false, Ordering::Release);
         if let Ok(mut mp) = inner.mix_pair.lock() {
             *mp = None;
         };
@@ -570,6 +582,9 @@ impl NativePlayer {
         Self::ensure_engine(inner)?;
         let gen = inner.pipe_gen.fetch_add(1, Ordering::Relaxed) + 1;
         inner.wake_file();
+        // A seek aimed at the previous track must not stay armed.
+        inner.seek_gen.fetch_add(1, Ordering::AcqRel);
+        inner.seek_pending.store(false, Ordering::Release);
         *inner.pipe_error.lock().map_err(|e| e.to_string())? = None;
         *inner.meta.lock().map_err(|e| e.to_string())? = meta.clone();
         if let Ok(mut mp) = inner.mix_pair.lock() {
@@ -979,46 +994,80 @@ impl NativePlayer {
 
     /// Seek, waiting for the pipeline to decode the target first when it
     /// lies past the decoded span. Stale seeks (track changed underneath)
-    /// are ignored.
+    /// are ignored; a newer seek supersedes an older wait.
     pub async fn seek(&self, position_ms: u64) -> Result<(), String> {
         let inner = self.inner()?;
         Self::ensure_engine(&inner)?;
         let id0 = Self::engine_id(&inner);
         let gen0 = inner.pipe_gen.load(Ordering::Relaxed);
+        // Every request takes ownership of the wait. An older call exits
+        // without clearing the newer one's state.
+        let seek_gen = inner.seek_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut seek_armed = false;
         loop {
-            if Self::engine_id(&inner) != id0 || inner.pipe_gen.load(Ordering::Relaxed) != gen0 {
-                // Stopped or superseded meanwhile: the new play owns the UI.
+            if inner.seek_gen.load(Ordering::Acquire) != seek_gen {
                 return Ok(());
             }
-            match Self::engine_seek(&inner, position_ms)? {
+            if Self::engine_id(&inner) != id0 || inner.pipe_gen.load(Ordering::Relaxed) != gen0 {
+                // Stopped or superseded meanwhile: the new play owns the UI.
+                Self::settle_seek(&inner, seek_gen);
+                return Ok(());
+            }
+            let outcome = match Self::engine_seek(&inner, position_ms) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    Self::settle_seek(&inner, seek_gen);
+                    return Err(e);
+                }
+            };
+            match outcome {
                 SeekOutcome::Applied => {
                     self.publish_now();
+                    Self::settle_seek(&inner, seek_gen);
                     return Ok(());
                 }
                 SeekOutcome::BeyondSpan => {
-                    if inner.file_active.load(Ordering::Acquire) && !seek_armed {
-                        seek_armed = true;
-                        if let Ok(mut err) = inner.pipe_error.lock() {
-                            *err = None;
+                    if inner.file_active.load(Ordering::Acquire) {
+                        if !seek_armed {
+                            seek_armed = true;
+                            if let Ok(mut err) = inner.pipe_error.lock() {
+                                *err = None;
+                            }
+                            inner.file_seek_ms.store(position_ms, Ordering::Relaxed);
+                            inner.file_seek_gen.fetch_add(1, Ordering::AcqRel);
+                            inner.wake_file();
                         }
-                        inner.file_seek_ms.store(position_ms, Ordering::Relaxed);
-                        inner.file_seek_gen.fetch_add(1, Ordering::AcqRel);
-                        inner.wake_file();
+                    } else {
+                        // Progressive stream: the decrypt pipeline can't
+                        // jump, so let it race to the target at full speed.
+                        // Chunks on the way are kept out of the mixer and
+                        // the landing rebuild queues the tail from the target.
+                        inner.seek_target.store(position_ms, Ordering::Relaxed);
+                        inner.seek_pending.store(true, Ordering::Release);
                     }
                     if let Some(err) = inner.pipe_error.lock().ok().and_then(|g| g.clone()) {
+                        Self::settle_seek(&inner, seek_gen);
                         return Err(err);
                     }
                     if Instant::now() > deadline {
                         eprintln!(
                             "sonora native: seek to {position_ms}ms timed out (track {id0:?})"
                         );
+                        Self::settle_seek(&inner, seek_gen);
                         return Err("seek timed out waiting for decode".into());
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
+        }
+    }
+
+    /// Drop the pending fast-forward flag, but only if this seek still owns
+    /// it. A superseded call leaves the newer target armed.
+    fn settle_seek(inner: &Arc<Inner>, seek_gen: u64) {
+        if inner.seek_gen.load(Ordering::Acquire) == seek_gen {
+            inner.seek_pending.store(false, Ordering::Release);
         }
     }
 
@@ -1425,6 +1474,9 @@ async fn pipeline_task(
     let mut part: Option<PartWriter> = None;
     let mut file_disabled = false;
     let mut first = true;
+    // Decoded-timeline length, matching the engine's `cum_ms` sum. Used to
+    // know whether a pending seek target is still ahead of us.
+    let mut decoded_ms = 0u64;
     let fail = |msg: String| {
         eprintln!("sonora native: pipeline {track_id} failed ({msg})");
         *inner.pipe_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
@@ -1449,6 +1501,21 @@ async fn pipeline_task(
             abort_part(&mut part);
             break;
         }
+        // A streaming seek past the decoded span makes the decoder the
+        // bottleneck. Race it to the target instead of waiting out the
+        // normal mixer backpressure, and hold the chunks on the way out of
+        // the queue (the seek rebuild appends the tail from the target).
+        // Only once no seek is in flight do held chunks go back into the
+        // queue, so a cancelled/timed-out seek never strands audio.
+        let pending = inner.seek_pending.load(Ordering::Acquire);
+        let racing = pending && inner.seek_target.load(Ordering::Relaxed) > decoded_ms;
+        if !pending {
+            if let Ok(g) = inner.engine.lock() {
+                if let Some(e) = g.as_ref() {
+                    e.flush_held(&track_id, gen);
+                }
+            }
+        }
         // Backpressure: decrypt outruns playback — wait for the mixer to
         // drain instead of queueing a whole track of PCM behind first audio.
         let queued = inner
@@ -1457,7 +1524,7 @@ async fn pipeline_task(
             .ok()
             .and_then(|g| g.as_ref().map(|e| e.pending()))
             .unwrap_or(0);
-        if queued > MAX_QUEUED_SOURCES {
+        if queued > MAX_QUEUED_SOURCES && !racing {
             if inner.pipe_gen.load(Ordering::Relaxed) != gen {
                 break;
             }
@@ -1560,6 +1627,14 @@ async fn pipeline_task(
                 channels,
                 duration_ms: frames * 1000 / rate.max(1) as u64,
             });
+            let chunk_ms = chunk.duration_ms;
+            // Re-check the seek target right before queueing: the landing
+            // may have happened during decrypt. Chunks before the target
+            // stay out of the mixer; the seek rebuild queues from the
+            // target chunk onward.
+            let hold = inner.seek_pending.load(Ordering::Acquire)
+                && !first
+                && inner.seek_target.load(Ordering::Relaxed) > decoded_ms;
             // Synchronous stretch (no awaits) plus the engine-side generation
             // check: a superseded same-track pipeline is rejected inside
             // play_first/append_chunk even if it slipped past the check above
@@ -1581,6 +1656,9 @@ async fn pipeline_task(
                 let op = if first {
                     e.play_first(track_id.clone(), chunk, total_ms, gen)
                         .map_err(|e| e.to_string())
+                } else if hold {
+                    e.append_chunk_held(&track_id, gen, chunk)
+                        .map_err(|e| e.to_string())
                 } else {
                     e.append_chunk(&track_id, gen, chunk)
                         .map_err(|e| e.to_string())
@@ -1598,6 +1676,7 @@ async fn pipeline_task(
                 abort_part(&mut part);
                 break;
             }
+            decoded_ms = decoded_ms.saturating_add(chunk_ms);
             if first {
                 first = false;
                 eprintln!("sonora native: first audio for {track_id}");
@@ -1605,7 +1684,14 @@ async fn pipeline_task(
             }
         }
         if prog.done_samples() >= total {
-            // All decrypted and appended: mark complete and persist.
+            // All decrypted and appended: mark complete and persist. A
+            // seek may still be waiting; queue held chunks first so the
+            // engine's tail is never missing audio.
+            if let Ok(g) = inner.engine.lock() {
+                if let Some(e) = g.as_ref() {
+                    e.flush_held(&track_id, gen);
+                }
+            }
             let done = {
                 match inner.engine.lock() {
                     Ok(g) => g
