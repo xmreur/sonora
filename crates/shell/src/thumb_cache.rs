@@ -13,6 +13,16 @@ const MAX_SIZE: u32 = 1024;
 const MIN_SIZE: u32 = 64;
 const MAX_BYTES: usize = 8 << 20;
 
+static THUMB_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Sonora/1.0 (artwork cache)")
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("thumb http client builds")
+});
+
 fn looks_like_image(bytes: &[u8]) -> bool {
     let jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
     let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
@@ -47,11 +57,7 @@ pub async fn thumb_cache(url: String, size: u32) -> Result<String, String> {
     if path.is_file() {
         return Ok(path.to_string_lossy().into_owned());
     }
-    let bytes = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Sonora/1.0 (artwork cache)")
-        .build()
-        .map_err(|e| format!("http client: {e}"))?
+    let bytes = THUMB_HTTP
         .get(&url)
         .send()
         .await

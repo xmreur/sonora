@@ -11,6 +11,7 @@ use crate::webplayback::{self, WebPlayback};
 use crate::widevine::{self, Cdm};
 use base64::Engine as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 async fn download_asset(url: &str, media_user_token: &str) -> Result<Vec<u8>> {
     let client = crate::error::shared_client();
@@ -154,11 +155,16 @@ async fn download_ranged(
         (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
         _ => return download_single(client, url, media_user_token).await,
     };
-    let mut out = Vec::with_capacity(total as usize);
-    out.extend_from_slice(&a);
+    // Reuse part `a` and drop each tail immediately after copying so peak RAM
+    // does not hold 2× the track during concatenation.
+    let mut out = a;
+    out.reserve((total as usize).saturating_sub(out.len()));
     out.extend_from_slice(&b);
+    drop(b);
     out.extend_from_slice(&c);
+    drop(c);
     out.extend_from_slice(&d);
+    drop(d);
     if out.len() as u64 != total || out.is_empty() {
         return Err(PlaybackError::Network("ranged download mismatch".into()));
     }
@@ -325,7 +331,7 @@ enum Priority {
 /// The CDM session (and its keys) lives as long as this struct.
 pub struct ProgressiveCtx {
     adam_id: String,
-    plain: Vec<u8>,
+    plain: Arc<Vec<u8>>,
     kind: CtxKind,
     done: usize,
     from_cache: bool,
@@ -384,7 +390,7 @@ impl ProgressiveCtx {
         if let Ok(layout) = cenc::select_layout(&bytes) {
             return Ok(Self {
                 adam_id: adam_id.to_string(),
-                plain: bytes,
+                plain: Arc::new(bytes),
                 kind: CtxKind::Encrypted { layout, live: None },
                 done: 0,
                 from_cache: true,
@@ -392,7 +398,7 @@ impl ProgressiveCtx {
         }
         Ok(Self {
             adam_id: adam_id.to_string(),
-            plain: bytes,
+            plain: Arc::new(bytes),
             kind: CtxKind::Plain,
             done: 0,
             from_cache: true,
@@ -466,7 +472,7 @@ impl ProgressiveCtx {
             let layout = cenc::select_layout(&cached)?;
             return Ok(Self {
                 adam_id: playback_id.to_string(),
-                plain: cached,
+                plain: Arc::new(cached),
                 kind: CtxKind::Encrypted { layout, live: None },
                 done: 0,
                 from_cache: true,
@@ -491,13 +497,18 @@ impl ProgressiveCtx {
                 );
                 Ok(Self {
                     adam_id: playback_id.to_string(),
-                    plain,
+                    plain: Arc::new(plain),
                     kind: CtxKind::Plain,
                     done: 0,
                     from_cache: false,
                 })
             }
             WebPlayback::Encrypted(info) => {
+                // Bail before downloading 10-40 MB of ciphertext if a foreground
+                // play already owns the CDM license slot.
+                if priority == Priority::Background && play_demand() {
+                    return Err(PlaybackError::Yielded);
+                }
                 let key_id = webplayback::decode_kid(&info.kid_base64)?;
                 // The asset download and the CDM open + challenge are
                 // independent: run them together, not back to back. Timed
@@ -594,7 +605,7 @@ impl ProgressiveCtx {
                 }
                 Ok(Self {
                     adam_id: playback_id.to_string(),
-                    plain: cipher,
+                    plain: Arc::new(cipher),
                     kind: CtxKind::Encrypted {
                         layout,
                         live: Some(LiveDecryptor::new(
@@ -636,6 +647,14 @@ impl ProgressiveCtx {
         &self.plain[..end.min(self.plain.len())]
     }
 
+    /// Zero-copy shared handle to the underlying m4a buffer for
+    /// [`crate::audio::PrefixDecoder::decode_new_shared`]. Callers must
+    /// drop the returned `Arc` before the next [`Self::decrypt_next`] so
+    /// in-place decryption stays unique (refcount == 1).
+    pub fn plaintext_arc(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.plain)
+    }
+
     pub fn adam_id(&self) -> &str {
         &self.adam_id
     }
@@ -670,7 +689,7 @@ impl ProgressiveCtx {
             CtxKind::Encrypted { layout, live } => match live {
                 None => {}
                 Some(state) => {
-                    let buf = &mut self.plain;
+                    let buf = Arc::make_mut(&mut self.plain);
                     let cdm = &state.cdm;
                     let key_id = &state.key_id;
                     cenc::decrypt_samples(
@@ -693,7 +712,7 @@ impl ProgressiveCtx {
     /// Full plaintext (only complete once `done_samples == total_samples`).
     /// Callers persist it unless `from_cache`.
     pub fn finish(self) -> Vec<u8> {
-        self.plain
+        Arc::try_unwrap(self.plain).unwrap_or_else(|a| (*a).clone())
     }
 }
 

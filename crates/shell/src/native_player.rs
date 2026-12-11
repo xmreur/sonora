@@ -11,7 +11,7 @@ use apple_music_core::playback::QueueItem;
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,12 @@ struct Inner {
     idle_logged: Mutex<bool>,
     /// Prefetch flights in progress (dedup: one fetch per id at a time).
     inflight: Mutex<std::collections::HashSet<String>>,
+    /// Generation counter for prefetch requests: a newer queue/track change
+    /// cancels any stale prefetch batch before it downloads another track.
+    prefetch_gen: AtomicU64,
+    /// Single-slot semaphore so background prefetches never download/decode
+    /// multiple tracks concurrently in RAM.
+    prefetch_gate: Arc<tokio::sync::Semaphore>,
     /// Progressive-pipeline generation: bumped on every new play/stop so a
     /// superseded background decrypt task exits at its next chunklet.
     pipe_gen: AtomicU64,
@@ -172,6 +178,17 @@ struct Inner {
     file_active: AtomicBool,
     file_seek_gen: AtomicU64,
     file_seek_ms: AtomicU64,
+    /// Wakes a local-file producer parked at EOF when either `file_seek_gen`
+    /// or `pipe_gen` advances.
+    file_wake: (Mutex<()>, Condvar),
+}
+
+impl Inner {
+    fn wake_file(&self) {
+        if let Ok(_g) = self.file_wake.0.lock() {
+            self.file_wake.1.notify_all();
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -191,6 +208,8 @@ impl NativePlayer {
                 last_log: Mutex::new((None, false)),
                 idle_logged: Mutex::new(false),
                 inflight: Mutex::new(std::collections::HashSet::new()),
+                prefetch_gen: AtomicU64::new(0),
+                prefetch_gate: Arc::new(tokio::sync::Semaphore::new(1)),
                 pipe_gen: AtomicU64::new(0),
                 play_gen: AtomicU64::new(0),
                 play_gate: Mutex::new(()),
@@ -204,6 +223,7 @@ impl NativePlayer {
                 file_active: AtomicBool::new(false),
                 file_seek_gen: AtomicU64::new(0),
                 file_seek_ms: AtomicU64::new(0),
+                file_wake: (Mutex::new(()), Condvar::new()),
             })),
         }
     }
@@ -488,6 +508,7 @@ impl NativePlayer {
     /// Silence the mixer and publish an empty report. Caller holds `play_gate`.
     fn silence_engine(&self, inner: &Inner) {
         inner.pipe_gen.fetch_add(1, Ordering::AcqRel);
+        inner.wake_file();
         if let Ok(g) = inner.engine.lock() {
             if let Some(e) = g.as_ref() {
                 let _ = e.stop();
@@ -514,6 +535,7 @@ impl NativePlayer {
         }
         Self::ensure_engine(inner)?;
         let gen = inner.pipe_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        inner.wake_file();
         *inner.pipe_error.lock().map_err(|e| e.to_string())? = None;
         *inner.meta.lock().map_err(|e| e.to_string())? = meta.clone();
         if let Ok(g) = inner.engine.lock() {
@@ -606,25 +628,27 @@ impl NativePlayer {
         Ok(())
     }
 
-    /// Background-prefetch the next few `ids` (resolve → decrypt →
-    /// decode-to-file) so Next starts with a warm PCM file. Fire-and-forget,
-    /// deduped: skips ids already cached or already in flight. Never touches
-    /// playback state. Disk holds several entries, so unlike the old RAM LRU
-    /// there is no eviction pressure from prefetching ahead.
+    /// Background-prefetch the next 2 `ids` (resolve → decrypt →
+    /// decode-to-file) so Next starts with a warm PCM file. Serialized behind
+    /// a single-slot semaphore and generation-gated so rapid skips never
+    /// download/decode multiple tracks concurrently in RAM.
     pub fn prefetch(&self, dev: String, mut_token: String, storefront: String, ids: Vec<String>) {
         let Some(inner) = self.inner.clone() else {
             return;
         };
+        let gen = inner.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
         tokio::spawn(async move {
+            let Ok(_permit) = inner.prefetch_gate.clone().acquire_owned().await else {
+                return;
+            };
             let mut fetched = 0usize;
             for id in ids.into_iter() {
-                if fetched >= 3 {
+                if inner.prefetch_gen.load(Ordering::Acquire) != gen {
                     break;
                 }
-                // Cache check is pure disk state — read it directly instead
-                // of locking the engine (a short lock here still queues
-                // behind nothing, but the whole point of prefetch is to
-                // never contend the engine with playback).
+                if fetched >= 2 {
+                    break;
+                }
                 if am_playback::pcm_cache::is_cached(&id) {
                     continue;
                 }
@@ -712,6 +736,7 @@ impl NativePlayer {
         };
         inner.play_gen.fetch_add(1, Ordering::AcqRel);
         inner.pipe_gen.fetch_add(1, Ordering::AcqRel);
+        inner.wake_file();
         if let Ok(g) = inner.engine.try_lock() {
             if let Some(e) = g.as_ref() {
                 let _ = e.stop();
@@ -748,6 +773,7 @@ impl NativePlayer {
                         }
                         inner.file_seek_ms.store(position_ms, Ordering::Relaxed);
                         inner.file_seek_gen.fetch_add(1, Ordering::AcqRel);
+                        inner.wake_file();
                     }
                     if let Some(err) = inner.pipe_error.lock().ok().and_then(|g| g.clone()) {
                         return Err(err);
@@ -943,8 +969,24 @@ async fn file_pipeline(
             let fresh = match dec.next_chunk(frames) {
                 Ok(Some(fresh)) => fresh,
                 Ok(None) => {
-                    let _ = tx.blocking_send(FileStep::End);
-                    return;
+                    if tx.blocking_send(FileStep::End).is_err() {
+                        return;
+                    }
+                    // Park until either a backward seek arrives (played chunks
+                    // were evicted to keep RAM flat) or a new track/stop bumps
+                    // `pipe_gen`.
+                    let Ok(mut guard) = task_inner.file_wake.0.lock() else {
+                        return;
+                    };
+                    while task_inner.pipe_gen.load(Ordering::Relaxed) == gen
+                        && task_inner.file_seek_gen.load(Ordering::Acquire) == seen
+                    {
+                        guard = match task_inner.file_wake.1.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    continue;
                 }
                 Err(e) => {
                     let _ = tx.blocking_send(FileStep::Err(e.to_string()));
@@ -1017,7 +1059,10 @@ async fn file_pipeline(
                         let _ = e.finish_chunks(&track_id, gen);
                     }
                 }
-                break;
+                am_playback::audio::trim_allocator();
+                // Stay alive until `producer` exits on `pipe_gen` change so a
+                // backward seek to a dropped chunklet still restarts cleanly.
+                continue;
             }
             FileStep::Audio(audio) => audio,
         };
@@ -1146,16 +1191,16 @@ async fn pipeline_task(
                 return (prog, inced, part, file_disabled, Err(e.to_string()));
             }
             let end = prog.prefix_end(prog.done_samples());
-            let prefix = prog.plaintext_prefix(end).to_vec();
+            let shared = prog.plaintext_arc();
             if inced.is_none() {
-                match PrefixDecoder::new(&prefix) {
+                match PrefixDecoder::new_shared(Arc::clone(&shared), end) {
                     Ok(d) => inced = Some(d),
                     Err(e) => return (prog, inced, part, file_disabled, Err(e.to_string())),
                 }
             }
             let dec = inced.as_mut().expect("decoder created above");
             let (rate, channels) = (dec.rate(), dec.channels());
-            let fresh = match dec.decode_new(&prefix) {
+            let fresh = match dec.decode_new_shared(shared, end) {
                 Ok((fresh, _)) => fresh,
                 Err(e) => return (prog, inced, part, file_disabled, Err(e.to_string())),
             };
@@ -1291,7 +1336,10 @@ async fn pipeline_task(
                 } else {
                     am_playback::pcm_cache::drop_pages(&dest);
                 }
+            } else {
+                drop(prog);
             }
+            drop(inced);
             // Publish the PCM file (header patch + atomic rename). Playback
             // never depended on it, so any failure just means no cache entry.
             if let Some(w) = part.take() {
@@ -1377,7 +1425,7 @@ async fn prefetch_one(
     // what used to freeze song changes (claim_and_silence / begin_loading
     // blocked on it while the UI showed the new track at 0:00 paused).
     tokio::task::spawn_blocking(move || {
-        am_playback::audio::NativeEngine::prime_file(catalog, &bytes).map_err(|e| e.to_string())
+        am_playback::audio::NativeEngine::prime_file(catalog, bytes).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("prime task: {e}"))?

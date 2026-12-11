@@ -67,6 +67,9 @@ pub struct LyricEngine {
     /// `lyricBgFlags`): explicit `bg`, bracket-only lines, and lines
     /// that start inside an unclosed parenthetical.
     bg_flags: Vec<bool>,
+    /// Precomputed word segments per line (avoids O(N²) paren walks and
+    /// per-frame String/Vec allocations during synced lyric rendering).
+    segments: Vec<Vec<WordView>>,
     /// Active line indices for the current position (old `lyricActiveSet`).
     active: Vec<usize>,
     /// The line the view centers on (old `lyricPrimary`).
@@ -203,6 +206,7 @@ impl LyricEngine {
         // spans stays plain text and paints solid when it is active.
         self.has_karaoke = lyrics.lines.iter().any(|l| !l.words.is_empty());
         self.bg_flags = compute_bg_flags(&lyrics.lines);
+        self.segments = compute_all_segments(&lyrics);
         self.lyrics = lyrics;
         self.error = None;
         self.reset_highlight();
@@ -214,6 +218,7 @@ impl LyricEngine {
         self.error = Some(msg);
         self.lyrics = Lyrics::default();
         self.bg_flags.clear();
+        self.segments.clear();
         self.has_karaoke = false;
         self.reset_highlight();
     }
@@ -508,45 +513,9 @@ impl LyricEngine {
 
     // -- words ------------------------------------------------------------
 
-    /// Per-segment views for one line: timed karaoke words (fill set by
-    /// [`Self::word_fill`]) or whitespace tokens of a plain line, each
-    /// flagged for parenthetical styling (old buildLyricLineContent +
-    /// lyricHTMLWithState's depth threading). A word counts as bracket
-    /// content when the paren is already open at its start or the word
-    /// itself opens one — matching the old per-character styling at
-    /// word granularity.
-    pub fn line_segments(&self, i: usize) -> Vec<WordView> {
-        let Some(l) = self.lyrics.lines.get(i) else {
-            return Vec::new();
-        };
-        let mut paren = false;
-        for line in self.lyrics.lines.iter().take(i) {
-            paren = walk_paren(line, paren, |_, _| {});
-        }
-        let mut out: Vec<WordView> = Vec::new();
-        walk_paren(l, paren, |si, inside| {
-            let text = if l.words.is_empty() {
-                l.text.split_whitespace().nth(si).unwrap_or("").to_owned()
-            } else {
-                l.words[si].text.clone()
-            };
-            out.push(WordView {
-                bracket: inside || text.contains('('),
-                text,
-                fill: 0.0,
-            });
-        });
-        // Apple syllable spans already carry the gap (`Need ` + `o` +
-        // `ther`). A missing space there is a syllable boundary, so it
-        // stays. Every other source is whole words with the spaces
-        // stripped (plain lines via split_whitespace, or spans that
-        // never included a trailing space).
-        let preserve_syllables =
-            !l.words.is_empty() && self.lyrics.source.starts_with("apple-syllable");
-        if !preserve_syllables {
-            pad_word_gaps(&mut out);
-        }
-        out
+    /// Per-segment views for one line, precomputed once on [`Self::set_lyrics`].
+    pub fn line_segments(&self, i: usize) -> &[WordView] {
+        self.segments.get(i).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Karaoke fill (0..=100) for word `wi` of line `i` at `pos`: held
@@ -638,12 +607,42 @@ fn compute_bg_flags(lines: &[LyricLine]) -> Vec<bool> {
     flags
 }
 
+fn compute_all_segments(lyrics: &Lyrics) -> Vec<Vec<WordView>> {
+    let is_apple_syllable = lyrics.source.starts_with("apple-syllable");
+    let mut all = Vec::with_capacity(lyrics.lines.len());
+    let mut paren = false;
+    for l in &lyrics.lines {
+        let mut out: Vec<WordView> = Vec::new();
+        paren = walk_paren(l, paren, |si, inside| {
+            let text = if l.words.is_empty() {
+                l.text.split_whitespace().nth(si).unwrap_or("").to_owned()
+            } else {
+                l.words[si].text.clone()
+            };
+            out.push(WordView {
+                bracket: inside || text.contains('('),
+                text,
+                fill: 0.0,
+            });
+        });
+        let preserve_syllables = !l.words.is_empty() && is_apple_syllable;
+        if !preserve_syllables {
+            pad_word_gaps(&mut out);
+        }
+        all.push(out);
+    }
+    all
+}
+
 // ---------------------------------------------------------------------------
 // Fetch/target orchestration around the engine — the old
 // `fetchLyrics`/`lyricsCache`/`autoFetchLyrics`/`openLyrics` cluster.
 // ---------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Maximum number of parsed lyric payloads retained in session memory.
+const LYRICS_CACHE_CAP: usize = 16;
 
 use crate::backend::{Backend, Pending};
 
@@ -668,8 +667,9 @@ pub enum LyricState {
 #[derive(Default)]
 pub struct LyricsUi {
     pub engine: LyricEngine,
-    /// Session cache by track id (old `lyricsCache`).
+    /// Session cache by track id, bounded to [`LYRICS_CACHE_CAP`].
     cache: HashMap<String, Lyrics>,
+    cache_order: VecDeque<String>,
     /// In-flight `get_lyrics` (old `lyricsFetchInFlight` dedupe).
     pub fetch: Pending<Lyrics>,
     /// Track the in-flight fetch serves.
@@ -790,6 +790,16 @@ impl LyricsUi {
             );
             if self.engine.track_id() == Some(id.as_str()) {
                 self.engine.set_lyrics(res.clone());
+            }
+            if !self.cache.contains_key(&id) {
+                while self.cache.len() >= LYRICS_CACHE_CAP {
+                    if let Some(old) = self.cache_order.pop_front() {
+                        self.cache.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                self.cache_order.push_back(id.clone());
             }
             self.cache.insert(id, res);
             return Some(line);
@@ -1108,7 +1118,7 @@ mod tests {
     }
 
     fn segment_text(e: &LyricEngine, i: usize) -> Vec<String> {
-        e.line_segments(i).into_iter().map(|s| s.text).collect()
+        e.line_segments(i).iter().map(|s| s.text.clone()).collect()
     }
 
     #[test]
@@ -1135,24 +1145,39 @@ mod tests {
         assert_eq!(segment_text(&spaced, 0), vec!["I been ", "waiting"]);
     }
 
+    fn engine_with_source(lines: Vec<LyricLine>, dur: u64, source: &str) -> LyricEngine {
+        let mut e = LyricEngine::default();
+        e.set_target("t1", "Song", "Artist");
+        e.set_duration(Some(dur));
+        e.set_lyrics(Lyrics {
+            text: String::new(),
+            lines,
+            synced: true,
+            source: source.into(),
+        });
+        e
+    }
+
     #[test]
     fn apple_syllable_spans_keep_their_own_spacing() {
-        let mut e = engine(vec![words_line(0, &[("o", 0), ("ther", 200)])], 3000);
-        e.lyrics.source = "apple-syllable".into();
+        let e = engine_with_source(
+            vec![words_line(0, &[("o", 0), ("ther", 200)])],
+            3000,
+            "apple-syllable",
+        );
         assert_eq!(segment_text(&e, 0), vec!["o", "ther"]);
 
-        let mut spaced = engine(
+        let spaced = engine_with_source(
             vec![words_line(0, &[("Need ", 0), ("o", 200), ("ther", 400)])],
             3000,
+            "apple-syllable",
         );
-        spaced.lyrics.source = "apple-syllable".into();
         assert_eq!(segment_text(&spaced, 0), vec!["Need ", "o", "ther"]);
     }
 
     #[test]
     fn spanless_line_on_a_syllable_payload_still_gets_spaces() {
-        let mut e = engine(vec![line(0, "(yeah, yeah)")], 3000);
-        e.lyrics.source = "apple-syllable".into();
+        let e = engine_with_source(vec![line(0, "(yeah, yeah)")], 3000, "apple-syllable");
         assert_eq!(segment_text(&e, 0), vec!["(yeah, ", "yeah)"]);
     }
 
@@ -1162,5 +1187,24 @@ mod tests {
         assert!(!e.has_karaoke());
         let e = engine(vec![words_line(0, &[("only", 0)])], 4000);
         assert!(e.has_karaoke(), "one real timed span is still karaoke");
+    }
+
+    #[test]
+    fn lyrics_cache_evicts_oldest_beyond_cap() {
+        let mut ui = LyricsUi::default();
+        for i in 0..(LYRICS_CACHE_CAP + 5) {
+            let id = format!("t{i}");
+            ui.fetching = Some(id);
+            ui.fetch.value = Some(Lyrics {
+                lines: vec![line(0, "hello")],
+                synced: true,
+                source: "test".into(),
+                ..Lyrics::default()
+            });
+            ui.tick_fetch();
+        }
+        assert_eq!(ui.cache.len(), LYRICS_CACHE_CAP);
+        assert!(!ui.cache.contains_key("t0"));
+        assert!(ui.cache.contains_key(&format!("t{}", LYRICS_CACHE_CAP + 4)));
     }
 }

@@ -827,6 +827,11 @@ pub struct SonoraApp {
     pub(crate) key_capture: Option<Action>,
     /// Conflict message shown in the keyboard settings.
     pub(crate) key_notice: Option<String>,
+    /// Last periodic glibc allocator trim (keeps long sessions flat).
+    last_trim: Instant,
+    /// Tracks whether any lyrics surface (View::Lyrics or fullscreen) was
+    /// open last frame so leaving it clears the supersampled glyph cache.
+    lyrics_surface_open: bool,
 }
 
 fn stamp() -> String {
@@ -1060,6 +1065,8 @@ impl SonoraApp {
             jam: crate::jam::JamUi::default(),
             key_capture: None,
             key_notice: None,
+            last_trim: Instant::now(),
+            lyrics_surface_open: false,
         };
         app.log(format!("sonora {} — egui shell", env!("CARGO_PKG_VERSION")));
         // Session boot (old restoreSession): seed the gray set from the
@@ -2916,6 +2923,10 @@ impl SonoraApp {
             Command::Show => self.show_window(ctx),
             Command::Minimize => {
                 self.window_hidden = true;
+                self.motion.release_all();
+                self.covers.trim_to_pinned();
+                crate::lyric_text::clear_cache();
+                shell::trim_allocator();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.log("minimized to tray");
             }
@@ -3317,10 +3328,17 @@ impl eframe::App for SonoraApp {
         self.fs.motion_pull_ms = pull;
         self.fs.motion_copy_ms = copy;
         self.fs.motion_upload_ms = upload;
-        // The fullscreen overlay hosts animated backgrounds (flow blobs,
-        // palette tween); keep the frame loop alive while it's open even
-        // when the player is paused.
-        if self.fullscreen {
+        // Release supersampled lyric glyph textures when no lyric surface is shown.
+        let lyrics_open = !self.window_hidden && (self.fullscreen || self.view == View::Lyrics);
+        if self.lyrics_surface_open && !lyrics_open {
+            crate::lyric_text::clear_cache();
+        }
+        self.lyrics_surface_open = lyrics_open;
+
+        // Only spin continuous repaints in fullscreen while actually animating
+        // (playing dynamic/flow/lyrics or active tween); paused static frames
+        // ride the 250ms poll cadence instead of churning OpenGL at monitor Hz.
+        if self.fullscreen && self.fullscreen_needs_repaint() {
             ctx.request_repaint();
         }
         self.sync_native_fullscreen(ctx);
@@ -3328,6 +3346,10 @@ impl eframe::App for SonoraApp {
         // reuse the transport state the player tick just settled.
         self.tick_tray(ctx);
         crate::store::save_if_changed(&self.settings, &mut self.settings_saved);
+        if self.last_trim.elapsed() >= Duration::from_secs(30) {
+            self.last_trim = Instant::now();
+            shell::trim_allocator();
+        }
     }
 
     /// Persist the queue mirror + position on shutdown (old persistQueue

@@ -13,16 +13,42 @@ use crate::token::TokenProvider;
 /// genres, charts…). Autoplay fills fan out over many seeds that repeat the
 /// same terms; without this the bursts trip Apple's rate limits (429) and
 /// starve foreground searches. Only successful responses are cached.
-/// TTL 5 min, capped (oldest-cleared) — catalog data is stable at that scale.
+/// Stored as compact JSON strings (6–10× smaller than `serde_json::Value`
+/// ASTs) under both an entry cap and a 4 MB byte ceiling, with expired
+/// entries swept on every write.
 fn get_cache() -> &'static std::sync::Mutex<CachedGets> {
     static CACHE: std::sync::LazyLock<std::sync::Mutex<CachedGets>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(CachedGets::new()));
     &CACHE
 }
 
+/// Shared HTTP client for all Apple Music API and LRCLIB calls. Reusing one
+/// client avoids reloading system TLS roots and rebuilding connection pools
+/// on every request.
+fn shared_api_http() -> &'static reqwest::Client {
+    static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("shared api http client builds")
+    });
+    &HTTP
+}
+
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const CACHE_MAX_ENTRIES: usize = 64;
+const CACHE_MAX_BYTES: usize = 4 << 20;
+const CACHE_MAX_ITEM_BYTES: usize = 1 << 20;
+
 struct CachedGets {
-    entries: std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
+    entries: std::collections::HashMap<String, (std::time::Instant, Box<str>)>,
     order: std::collections::VecDeque<String>,
+    total_bytes: usize,
 }
 
 impl CachedGets {
@@ -30,29 +56,70 @@ impl CachedGets {
         Self {
             entries: std::collections::HashMap::new(),
             order: std::collections::VecDeque::new(),
+            total_bytes: 0,
         }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some((_, raw)) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(raw.len());
+        }
+    }
+
+    fn sweep_expired(&mut self) {
+        let mut keep = std::collections::VecDeque::with_capacity(self.order.len());
+        while let Some(k) = self.order.pop_front() {
+            let fresh = self
+                .entries
+                .get(&k)
+                .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL);
+            if fresh {
+                keep.push_back(k);
+            } else {
+                self.remove_key(&k);
+            }
+        }
+        self.order = keep;
     }
 
     fn get(&mut self, key: &str) -> Option<serde_json::Value> {
-        let (at, v) = self.entries.get(key)?;
-        if at.elapsed() < std::time::Duration::from_secs(300) {
-            return Some(v.clone());
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|(at, _)| at.elapsed() >= CACHE_TTL);
+        if expired {
+            self.remove_key(key);
+            return None;
         }
-        self.entries.remove(key);
-        None
+        let (_, raw) = self.entries.get(key)?;
+        serde_json::from_str(raw).ok()
     }
 
-    fn put(&mut self, key: String, value: serde_json::Value) {
-        if self.entries.len() >= 300 {
-            // Cap reached: drop the oldest quarter (insertion order).
-            for _ in 0..75 {
-                if let Some(old) = self.order.pop_front() {
-                    self.entries.remove(&old);
-                }
-            }
+    fn put(&mut self, key: String, value: &serde_json::Value) {
+        let Ok(raw) = serde_json::to_string(value) else {
+            return;
+        };
+        let bytes = raw.len();
+        if bytes > CACHE_MAX_ITEM_BYTES {
+            return;
+        }
+        self.sweep_expired();
+        if self.entries.contains_key(&key) {
+            self.remove_key(&key);
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > CACHE_MAX_BYTES
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.remove_key(&old);
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, (std::time::Instant::now(), value));
+        self.total_bytes += bytes;
+        self.entries
+            .insert(key, (std::time::Instant::now(), raw.into_boxed_str()));
     }
 }
 
@@ -62,7 +129,7 @@ fn cached_get(url: &str) -> Option<serde_json::Value> {
 
 fn cached_put(url: &str, value: &serde_json::Value) {
     if let Ok(mut cache) = get_cache().lock() {
-        cache.put(url.to_string(), value.clone());
+        cache.put(url.to_string(), value);
     }
 }
 
@@ -341,14 +408,7 @@ pub fn sample_playlist_seeds(ids: &[String], n: usize) -> Vec<String> {
 
 /// LRCLIB lookup with no Apple session. Local files use this directly.
 pub async fn fetch_lrclib(artist: &str, title: &str) -> Result<Lyrics> {
-    let http = reqwest::Client::builder()
-        .user_agent("apple-music-linux-client/0.1")
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .read_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| CoreError::Http(e.to_string()))?;
-    fetch_lrclib_with(&http, artist, title).await
+    fetch_lrclib_with(shared_api_http(), artist, title).await
 }
 
 async fn fetch_lrclib_with(http: &reqwest::Client, artist: &str, title: &str) -> Result<Lyrics> {
@@ -412,19 +472,9 @@ impl<'a> ApiClient<'a> {
         storefront: &str,
         base: &str,
     ) -> Result<Self> {
-        // Timeouts are load-bearing: the play chain runs `get_song` here
-        // concurrently with `ProgressiveCtx::begin`, and an unbounded
-        // request left the song change waiting forever.
-        let http = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(20))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| CoreError::Http(e.to_string()))?;
         Ok(Self {
             provider,
-            http,
+            http: shared_api_http().clone(),
             storefront: storefront.to_string(),
             base: base.to_string(),
         })
@@ -2107,5 +2157,24 @@ mod tests {
         let c = ApiClient::new(&p, "us").unwrap();
         assert!(c.rename_playlist("p.x", "   ").await.is_err());
         std::env::remove_var("TEST_DEV_TOKEN_RN");
+    }
+
+    #[test]
+    fn cached_gets_enforces_entry_and_byte_caps() {
+        let mut cache = CachedGets::new();
+        for i in 0..(CACHE_MAX_ENTRIES + 10) {
+            cache.put(format!("k{i}"), &serde_json::json!({"i": i}));
+        }
+        assert!(cache.entries.len() <= CACHE_MAX_ENTRIES);
+        assert!(cache.get("k0").is_none(), "oldest entries evicted");
+        assert_eq!(
+            cache.get(&format!("k{}", CACHE_MAX_ENTRIES + 9)),
+            Some(serde_json::json!({"i": CACHE_MAX_ENTRIES + 9}))
+        );
+        // Oversized single items are skipped instead of blowing the budget.
+        let huge = serde_json::json!({ "blob": "x".repeat(CACHE_MAX_ITEM_BYTES + 16) });
+        cache.put("huge".into(), &huge);
+        assert!(cache.get("huge").is_none());
+        assert!(cache.total_bytes <= CACHE_MAX_BYTES);
     }
 }

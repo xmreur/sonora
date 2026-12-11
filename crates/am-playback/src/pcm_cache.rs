@@ -188,6 +188,9 @@ pub struct PartWriter {
     rate: u32,
     channels: u16,
     frames: u64,
+    /// Reused across packet appends so streaming decode does not allocate
+    /// a fresh s16 Vec per packet.
+    s16_buf: Vec<i16>,
 }
 
 impl PartWriter {
@@ -207,6 +210,7 @@ impl PartWriter {
             rate,
             channels,
             frames: 0,
+            s16_buf: Vec::new(),
         })
     }
 
@@ -218,13 +222,16 @@ impl PartWriter {
         if !pcm.len().is_multiple_of(self.channels.max(1) as usize) {
             return Err(PlaybackError::Audio("pcm cache: ragged chunk".into()));
         }
-        let s16 = crate::audio::f32_to_s16(pcm);
+        self.s16_buf.clear();
+        self.s16_buf.reserve(pcm.len());
+        self.s16_buf
+            .extend(pcm.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16));
         // SAFETY: i16 and u8 are both plain data; the byte view borrows
-        // `s16` for exactly this write call, same endianness both ends.
+        // `s16_buf` for exactly this write call, same endianness both ends.
         let bytes = unsafe {
             std::slice::from_raw_parts(
-                s16.as_ptr() as *const u8,
-                std::mem::size_of_val(s16.as_slice()),
+                self.s16_buf.as_ptr() as *const u8,
+                std::mem::size_of_val(self.s16_buf.as_slice()),
             )
         };
         self.file
@@ -236,7 +243,7 @@ impl PartWriter {
         self.file
             .flush()
             .map_err(|e| PlaybackError::Audio(format!("pcm cache: flush ({e})")))?;
-        self.frames += s16.len() as u64 / self.channels.max(1) as u64;
+        self.frames += self.s16_buf.len() as u64 / self.channels.max(1) as u64;
         Ok(())
     }
 
