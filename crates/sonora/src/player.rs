@@ -495,6 +495,117 @@ impl PosClock {
     }
 }
 
+/// Live visual crossfade state driven by the audio engine's `mix_progress` (`0.0..=1.0`).
+/// Keeps player bar, Kawarp background, immersive cover, metadata, and lyrics
+/// smoothly synchronized to the real DJ blend without snapping early.
+#[derive(Clone, Debug)]
+pub struct MixVisualState {
+    pub active: bool,
+    /// Smoothed 60 FPS progress in `0.0..=1.0`.
+    pub progress: f32,
+    pub target: f32,
+    pub from_title: String,
+    pub from_artist: String,
+    pub from_album: String,
+    pub from_art: Option<String>,
+    pub to_id: Option<String>,
+    pub to_title: String,
+    pub to_artist: String,
+    pub to_album: String,
+    pub to_art: Option<String>,
+    last_step: Instant,
+}
+
+impl Default for MixVisualState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            progress: 0.0,
+            target: 0.0,
+            from_title: String::new(),
+            from_artist: String::new(),
+            from_album: String::new(),
+            from_art: None,
+            to_id: None,
+            to_title: String::new(),
+            to_artist: String::new(),
+            to_album: String::new(),
+            to_art: None,
+            last_step: Instant::now(),
+        }
+    }
+}
+
+impl MixVisualState {
+    pub fn update_from_report(&mut self, report: &PlayerReport) {
+        if let Some(p) = report.mix_progress {
+            if !self.active {
+                self.progress = p;
+                self.last_step = Instant::now();
+            }
+            self.active = true;
+            self.target = p.clamp(0.0, 1.0);
+            if let Some(t) = &report.mix_from_title {
+                self.from_title = t.clone();
+            }
+            if let Some(a) = &report.mix_from_artist {
+                self.from_artist = a.clone();
+            }
+            if let Some(al) = &report.mix_from_album {
+                self.from_album = al.clone();
+            }
+            if report.mix_from_art.is_some() {
+                self.from_art = report.mix_from_art.clone();
+            }
+            if report.mix_to_id.is_some() {
+                self.to_id = report.mix_to_id.clone();
+            }
+            if let Some(t) = &report.mix_to_title {
+                self.to_title = t.clone();
+            }
+            if let Some(a) = &report.mix_to_artist {
+                self.to_artist = a.clone();
+            }
+            if let Some(al) = &report.mix_to_album {
+                self.to_album = al.clone();
+            }
+            if report.mix_to_art.is_some() {
+                self.to_art = report.mix_to_art.clone();
+            }
+        } else if self.active {
+            // Smoothly finish the final tail to 1.0 before clearing so there is zero snap.
+            self.target = 1.0;
+        }
+    }
+
+    /// Advance smoothed progress toward `target` at frame rate. Returns `true`
+    /// while the visual mix is still active.
+    pub fn step(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_step).as_secs_f32().clamp(0.0, 0.1);
+        self.last_step = now;
+        if !self.active {
+            return false;
+        }
+        let alpha = (dt * 14.0).clamp(0.08, 1.0);
+        self.progress += (self.target - self.progress) * alpha;
+        if self.target >= 0.999 && self.progress >= 0.992 {
+            self.reset();
+            return false;
+        }
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.progress = 0.0;
+        self.target = 0.0;
+        self.from_art = None;
+        self.to_id = None;
+        self.to_art = None;
+    }
+}
+
 pub struct PlayerUi {
     /// Latest status report from the engine.
     pub report: Option<PlayerReport>,
@@ -519,6 +630,14 @@ pub struct PlayerUi {
     pub album_by_track: HashMap<String, String>,
     /// In-flight `player_play` outcome (message → status, id adoption).
     pub play: Pending<PlayOutcome>,
+    /// In-flight smooth transition handoff `(target_queue_index, outcome)`.
+    transition: Pending<(usize, PlayOutcome)>,
+    /// Once-per-track guard so smooth transitions fire at most once per track.
+    pub(crate) transition_armed_for: Option<String>,
+    /// Live visual mix choreography synced to `PlayerReport::mix_progress`.
+    pub mix_vis: MixVisualState,
+    /// Last time the <400 MB RSS pressure guard checked `/proc/self/statm`.
+    last_rss_check: Instant,
     /// In-flight radio fill (fetch → append as autoplay entries).
     radio: Pending<RadioFill>,
     status: Pending<PlayerReport>,
@@ -606,6 +725,10 @@ impl Default for PlayerUi {
             art_by_track: HashMap::new(),
             album_by_track: HashMap::new(),
             play: Pending::default(),
+            transition: Pending::default(),
+            transition_armed_for: None,
+            mix_vis: MixVisualState::default(),
+            last_rss_check: Instant::now(),
             radio: Pending::default(),
             status: Pending::default(),
             last_poll: Instant::now(),
@@ -764,7 +887,18 @@ impl SonoraApp {
         // Consume finished calls.
         self.player.status.poll();
         self.player.play.poll();
+        self.player.transition.poll();
         self.player.radio.poll();
+        if let Some((next_idx, out)) = self.player.transition.value.take() {
+            self.on_transition_committed(next_idx, out, ctx);
+        }
+        if let Some(err) = self.player.transition.error.take() {
+            if err == "sought back" {
+                self.player.transition_armed_for = None;
+            }
+            // Cache miss or superseded — fall back silently to normal `on_track_end`.
+            self.log_dbg(format!("transition fallback: {err}"));
+        }
         if let Some(out) = self.player.play.value.take() {
             self.adopt_played_id(out);
         }
@@ -836,9 +970,11 @@ impl SonoraApp {
             }
         }
 
-        // Keep the poll chain alive. A jam that is loading or seeking
-        // polls faster so the snap lands as soon as the decoder does.
-        let cadence = if self.jam.pending_sync || self.jam.guest_seek.busy() {
+        // Keep the poll chain alive. Poll faster during jams or active DJ mixes
+        // so Apple Music-style mix animations stay silky smooth.
+        let cadence = if self.player.mix_vis.active {
+            Duration::from_millis(60)
+        } else if self.jam.pending_sync || self.jam.guest_seek.busy() {
             Duration::from_millis(80)
         } else {
             POLL
@@ -855,6 +991,13 @@ impl SonoraApp {
                 self.player.status.start(rx);
                 self.player.last_poll = Instant::now();
             }
+        }
+
+        // Advance smoothed 60 FPS mix animation progress & enforce < 400 MB RSS budget.
+        let mix_animating = self.player.mix_vis.step();
+        if self.player.last_rss_check.elapsed() >= Duration::from_secs(4) {
+            self.player.last_rss_check = Instant::now();
+            self.enforce_rss_budget();
         }
 
         // Persist the mirror periodically while playing (old pollTick%40).
@@ -879,7 +1022,7 @@ impl SonoraApp {
         // The interpolated position (bar readout + karaoke fill)
         // advances every frame while playing — repaint continuously
         // instead of at the 250ms poll cadence.
-        if self.player.clock.is_playing() {
+        if self.player.clock.is_playing() || mix_animating {
             ctx.request_repaint();
         }
         ctx.request_repaint_after(cadence);
@@ -988,6 +1131,10 @@ impl SonoraApp {
         let track_changed = tid != self.player.last_track_id;
         if track_changed {
             self.player.ended_handled = None;
+            self.player.transition_armed_for = None;
+            crate::lyric_text::clear_cache();
+            self.covers.trim_to_pinned();
+            shell::trim_allocator();
             // A track switch re-anchors the smooth clock on this
             // report's own position (old resetProgress + adopt
             // seeding); same-track reports then maintain it in `note`.
@@ -1131,7 +1278,14 @@ impl SonoraApp {
         self.player.was_playing = Some(report.playing);
         self.player.last_track_id = tid;
         self.player.report_at = Instant::now();
+        self.player.mix_vis.update_from_report(&report);
+        if let Some(ref next_art) = self.player.mix_vis.to_art {
+            // Keep incoming thumbnail warm (128² = 64 KB); Kawarp consumes
+            // `dyn_pixels` directly from `tick_dynamic_bg`.
+            let _ = self.covers.get(ctx, &self.backend, next_art, 128);
+        }
         self.player.report = Some(report);
+        self.maybe_trigger_transition(ctx);
         if self.jam.is_host() {
             self.on_host_report(track_changed, playing_flipped, load_confirmed);
         } else if self.jam.is_guest() {
@@ -1414,6 +1568,195 @@ impl SonoraApp {
             self.player.index = Some(i.min(self.player.queue.len() - 1));
         }
         self.log_dbg(format!("dropped unresolvable: {}", ids.join(", ")));
+    }
+
+    /// Decide whether the current playing report has entered the smooth
+    /// transition lead window for the upcoming track. Pure predicate so it
+    /// can be unit-tested without an audio device.
+    pub(crate) fn should_trigger_transition(&self, report: &PlayerReport) -> Option<(usize, bool)> {
+        if self.settings.transition.mode == shell::TransitionMode::Off {
+            return None;
+        }
+        if !report.playing
+            || self.player.user_paused
+            || self.jam.is_guest()
+            || self.player.play.busy()
+            || self.player.transition.busy()
+            || self.player.awaiting.is_some()
+            || self.player.seeking
+            || report.duration_ms < 5_000
+        {
+            return None;
+        }
+        let cur_id = report.track_id.as_deref()?;
+        if self.current_id().as_deref() != Some(cur_id) {
+            return None;
+        }
+        if self.player.transition_armed_for.as_deref() == Some(cur_id) {
+            return None;
+        }
+        let next_idx = if self.settings.loop_one {
+            self.player.index?
+        } else if let Some(nx) = self.next_playable(1) {
+            nx
+        } else if self.settings.loop_queue {
+            self.first_playable()?
+        } else {
+            return None;
+        };
+        let cur_album = self
+            .current_entry()
+            .and_then(|e| e.album.as_deref())
+            .filter(|a| !a.is_empty());
+        let next_album = self
+            .player
+            .queue
+            .get(next_idx)
+            .and_then(|e| e.album.as_deref())
+            .filter(|a| !a.is_empty());
+        let same_album = match (cur_album, next_album) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let remaining_ms = report.duration_ms.saturating_sub(report.position_ms);
+        let lead_ms = self
+            .settings
+            .transition
+            .stage_lead_ms(same_album)
+            .min(report.duration_ms / 2);
+        if remaining_ms <= lead_ms {
+            Some((next_idx, same_album))
+        } else {
+            None
+        }
+    }
+
+    fn maybe_trigger_transition(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.player.report.clone() else {
+            return;
+        };
+        let Some((next_idx, same_album)) = self.should_trigger_transition(&report) else {
+            return;
+        };
+        let Some(next_entry) = self.player.queue.get(next_idx).cloned() else {
+            return;
+        };
+        // Mark armed now so a cache miss falls back cleanly to `on_track_end`
+        // instead of re-checking every 250 ms poll.
+        self.player.transition_armed_for = report.track_id.clone();
+        // Pre-warm incoming 128² thumbnail (64 KB, shared with Kawarp/palette).
+        if let Some(ref art) = next_entry.art {
+            let _ = self.covers.get(ctx, &self.backend, art, 128);
+        }
+        // Pass exact last-lyric finish time (when synced lyrics are loaded) so
+        // SmartMix targets the sweet-spot downbeat right after the final lyric.
+        let last_lyric_end_ms = report
+            .track_id
+            .as_deref()
+            .and_then(|id| self.lyrics.last_lyric_end_ms(id));
+        let ahead: Vec<QueueItem> = self
+            .player
+            .queue
+            .iter()
+            .skip(next_idx + 1)
+            .take(MIRROR_AHEAD)
+            .map(|e| e.item.clone())
+            .collect();
+        let config = self.settings.transition;
+        let state = self.backend.state.clone();
+        let rx = self.backend.call(ctx, async move {
+            shell::commands::player_transition_next(
+                &state,
+                next_entry.item,
+                ahead,
+                next_entry.album,
+                next_entry.art,
+                next_entry.duration_ms,
+                config,
+                same_album,
+                last_lyric_end_ms,
+            )
+            .await
+            .map(|r| {
+                (
+                    next_idx,
+                    PlayOutcome {
+                        track_id: (!r.track_id.is_empty()).then_some(r.track_id),
+                        message: r.message,
+                    },
+                )
+            })
+        });
+        self.player.transition.start(rx);
+    }
+
+    /// Hard RAM ceiling safeguard: if process RSS ever reaches `RSS_GUARD_MB`,
+    /// shed unpinned covers, inactive lyric/motion caches (never tearing down
+    /// fullscreen's active animated cover or visible lyrics), and glibc arenas.
+    pub(crate) fn enforce_rss_budget(&mut self) {
+        if let Some(mb) = shell::process_rss_mb() {
+            if mb >= shell::RSS_GUARD_MB {
+                if !self.fullscreen {
+                    self.motion.release_all();
+                }
+                self.covers.trim_to_pinned();
+                if !self.fullscreen && self.view != crate::app::View::Lyrics {
+                    crate::lyric_text::clear_cache();
+                }
+                shell::trim_allocator();
+                self.log_dbg(format!("rss guard trimmed caches at {mb} MB"));
+            }
+        }
+    }
+
+    fn on_transition_committed(
+        &mut self,
+        next_idx: usize,
+        out: PlayOutcome,
+        ctx: &egui::Context,
+    ) {
+        let Some(entry) = self.player.queue.get(next_idx).cloned() else {
+            return;
+        };
+        let prev_mix = self.player.report.as_ref().and_then(|r| r.mix_progress);
+        let live_pos = self
+            .player
+            .report
+            .as_ref()
+            .filter(|r| r.track_id.as_deref() == Some(entry.item.id.as_str()))
+            .map(|r| r.position_ms)
+            .unwrap_or(0);
+        self.player.index = Some(next_idx);
+        self.player.ended_handled = None;
+        self.player.transition_armed_for = None;
+        self.player.last_playing_pos = live_pos;
+        let dur = entry.duration_ms.unwrap_or(0);
+        self.player.clock.on_track_change(live_pos, dur, true);
+        self.player.report = Some(PlayerReport {
+            playing: true,
+            track_id: Some(entry.item.id.clone()),
+            title: entry.item.title.clone(),
+            artist: entry.item.artist.clone(),
+            album: entry.album.clone(),
+            art_url: entry.art.clone(),
+            position_ms: live_pos,
+            duration_ms: dur,
+            mix_progress: prev_mix,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        });
+        self.player.last_track_id = Some(entry.item.id);
+        self.player.was_playing = Some(true);
+        self.player.report_at = Instant::now();
+        self.adopt_played_id(out);
+        crate::lyric_text::clear_cache();
+        self.covers.trim_to_pinned();
+        shell::trim_allocator();
+        self.enforce_rss_budget();
+        self.persist_now();
+        self.maybe_fill_radio(ctx);
+        self.maybe_push_discord(ctx);
+        self.sync_jam_host();
     }
 
     /// End of the current track (old maybeAutoAdvance tail): loop-one
@@ -1756,6 +2099,8 @@ impl SonoraApp {
         self.player.queue = entries;
         self.player.index = Some(start);
         self.player.ended_handled = None;
+        self.player.transition_armed_for = None;
+        self.player.mix_vis.reset();
         self.player.user_paused = false;
         self.player.restored = None;
         self.player.origin = QueueOrigin::from_entries(&self.player.queue);
@@ -1847,8 +2192,16 @@ impl SonoraApp {
         self.player.cancel_radio_retry();
         self.player.index = Some(i);
         self.player.ended_handled = None;
+        self.player.transition_armed_for = None;
+        self.player.mix_vis.reset();
         self.player.user_paused = false;
         self.player.restored = None;
+        if self.settings.transition.fade_on_skip {
+            self.backend
+                .state
+                .native
+                .fade_out_current(shell::SKIP_FADE_MS);
+        }
         self.begin_load(ctx, i);
         let ahead: Vec<QueueItem> = self
             .player
@@ -2131,6 +2484,8 @@ impl SonoraApp {
         // Local seek: the clock jumps now (old markSeek), reports catch
         // up behind it.
         self.player.clock.mark_seek(position_ms);
+        self.player.transition_armed_for = None;
+        self.player.mix_vis.reset();
         let state = self.backend.state.clone();
         self.backend.fire(ctx, "seek", async move {
             shell::commands::player_seek(&state, position_ms).await
@@ -3956,5 +4311,83 @@ pub(crate) mod tests {
             app.search_history.is_empty(),
             "a song with no id is ignored"
         );
+    }
+
+    #[test]
+    fn transition_trigger_respects_mode_window_album_and_arm_guard() {
+        let mut app = test_app();
+        let mut e1 = entry("t1", "One", "Artist", 180_000);
+        e1.album = Some("Album A".into());
+        let mut e2 = entry("t2", "Two", "Artist", 180_000);
+        e2.album = Some("Album B".into());
+        let mut e3 = entry("t3", "Three", "Artist", 180_000);
+        e3.album = Some("Album B".into());
+        app.player.queue = vec![e1, e2, e3];
+        app.player.index = Some(0);
+
+        let report_mid = PlayerReport {
+            playing: true,
+            track_id: Some("t1".into()),
+            position_ms: 100_000,
+            duration_ms: 180_000,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        };
+        let report_near = PlayerReport {
+            playing: true,
+            track_id: Some("t1".into()),
+            position_ms: 176_500,
+            duration_ms: 180_000,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        };
+
+        // Default mode is Off -> never triggers.
+        assert_eq!(app.settings.transition.mode, shell::TransitionMode::Off);
+        assert_eq!(app.should_trigger_transition(&report_near), None);
+
+        // Enable 4s Crossfade: mid-track does not trigger, last 3.5s triggers with same_album=false.
+        app.settings.transition.mode = shell::TransitionMode::Crossfade;
+        app.settings.transition.duration_ms = 4_000;
+        assert_eq!(app.should_trigger_transition(&report_mid), None);
+        assert_eq!(
+            app.should_trigger_transition(&report_near),
+            Some((1, false))
+        );
+
+        // Arm guard prevents duplicate triggers for the same track.
+        app.player.transition_armed_for = Some("t1".into());
+        assert_eq!(app.should_trigger_transition(&report_near), None);
+
+        // Same-album tracks: preserve_album_flow uses Gapless stage lead (6s), so 9s remaining
+        // does not trigger early, while 4s remaining triggers with same_album=true.
+        app.player.index = Some(1);
+        app.player.transition_armed_for = None;
+        let same_album_far = PlayerReport {
+            playing: true,
+            track_id: Some("t2".into()),
+            position_ms: 171_000,
+            duration_ms: 180_000,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        };
+        let same_album_near = PlayerReport {
+            playing: true,
+            track_id: Some("t2".into()),
+            position_ms: 176_000,
+            duration_ms: 180_000,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        };
+        assert_eq!(app.should_trigger_transition(&same_album_far), None);
+        assert_eq!(
+            app.should_trigger_transition(&same_album_near),
+            Some((2, true))
+        );
+
+        // Old settings JSON without `transition` field deserializes cleanly with Off default.
+        let legacy: crate::app::Settings = serde_json::from_str(r#"{"volume":75.0}"#).unwrap();
+        assert_eq!(legacy.transition.mode, shell::TransitionMode::Off);
+        assert!(!legacy.transition.fade_on_skip);
     }
 }

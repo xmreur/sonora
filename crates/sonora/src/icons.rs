@@ -162,6 +162,30 @@ pub fn gear(painter: &Painter, rect: Rect, color: Color32) {
     fa(painter, rect, color, 0xF013, 0.56);
 }
 
+/// Two intersecting fade curves (smooth track transitions).
+pub fn transitions(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(9.0);
+    let w = r.width();
+    let h = r.height();
+    let stroke = Stroke::new(1.7, color);
+    // Outgoing fade-down curve (top-left → bottom-right)
+    let down = [
+        pos2(r.left(), r.top() + h * 0.12),
+        pos2(r.left() + w * 0.35, r.top() + h * 0.18),
+        pos2(r.left() + w * 0.65, r.bottom() - h * 0.18),
+        pos2(r.right(), r.bottom() - h * 0.12),
+    ];
+    // Incoming fade-up curve (bottom-left → top-right)
+    let up = [
+        pos2(r.left(), r.bottom() - h * 0.12),
+        pos2(r.left() + w * 0.35, r.bottom() - h * 0.18),
+        pos2(r.left() + w * 0.65, r.top() + h * 0.18),
+        pos2(r.right(), r.top() + h * 0.12),
+    ];
+    painter.add(egui::Shape::line(down.to_vec(), stroke));
+    painter.add(egui::Shape::line(up.to_vec(), stroke));
+}
+
 /// Icon button that stays filled while `active` (the queue toggle).
 pub fn button_active(
     ui: &mut Ui,

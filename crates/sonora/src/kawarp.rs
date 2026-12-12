@@ -312,6 +312,9 @@ struct Meta {
     speed: Speed,
     /// CSS `brightness()` on the warp. 1 leaves the cover alone.
     brightness: f32,
+    /// Optional audio-synced crossfade progress (`0.0..=1.0`) during an active
+    /// DJ mix so Kawarp morphs continuously across the full transition duration.
+    mix_override: Option<f32>,
 }
 
 impl Meta {
@@ -322,6 +325,7 @@ impl Meta {
             advance: false,
             speed: Speed::new(),
             brightness: 1.0,
+            mix_override: None,
         }
     }
 }
@@ -476,6 +480,13 @@ pub fn set_brightness(brightness: f32) {
     META.with(|m| m.borrow_mut().brightness = brightness);
 }
 
+/// Drive Kawarp's cover crossfade directly from live audio mix progress
+/// (`Some(0.0..=1.0)`) during a smooth track transition, or `None` for normal
+/// 1000 ms wall-clock crossfades.
+pub fn set_mix_override(progress: Option<f32>) {
+    META.with(|m| m.borrow_mut().mix_override = progress.map(|p| p.clamp(0.0, 1.0)));
+}
+
 /// The `egui_glow` callback body: init once, ingest this frame's inputs,
 /// render. Draws nothing until a cover exists, so the base gradient
 /// underneath shows through — the old `render()` early-return on
@@ -505,7 +516,7 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
     }
 
     // Inputs first: never hold a thread-local borrow across GL work.
-    let (cover, advance, target, follow, brightness) = META.with(|m| {
+    let (cover, advance, target, follow, brightness, mix_override) = META.with(|m| {
         let mut m = m.borrow_mut();
         (
             m.pixels.take(),
@@ -513,6 +524,7 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
             m.speed.target,
             m.speed.follow,
             m.brightness,
+            m.mix_override,
         )
     });
 
@@ -531,7 +543,7 @@ pub fn paint(info: PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
             return;
         }
         // SAFETY: same context; egui restores its own state after us.
-        unsafe { g.render(gl, &info, advance, target, follow, brightness) };
+        unsafe { g.render(gl, &info, advance, target, follow, brightness, mix_override) };
     });
 
     // Any GL error means the port is broken on this driver — park on the
@@ -915,6 +927,7 @@ impl Gfx {
         target: f32,
         follow: bool,
         brightness: f32,
+        mix_override: Option<f32>,
     ) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -932,7 +945,14 @@ impl Gfx {
         }
 
         let mut blend_factor = 1.0f32;
-        if self.transitioning {
+        if let Some(p) = mix_override {
+            if self.transitioning {
+                blend_factor = p.clamp(0.0, 1.0);
+                if blend_factor >= 0.999 {
+                    self.transitioning = false;
+                }
+            }
+        } else if self.transitioning {
             let elapsed = now.duration_since(self.transition_at).as_secs_f32();
             blend_factor = (elapsed / TRANSITION.as_secs_f32()).min(1.0);
             if blend_factor >= 1.0 {

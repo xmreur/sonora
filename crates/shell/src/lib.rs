@@ -18,6 +18,11 @@ pub mod thumb_cache;
 pub mod updater;
 
 pub use am_playback::audio::{trim_allocator, tune_allocator};
+pub use am_playback::transition::{
+    process_rss_mb, rss_under_budget, LoopSpec, LoopTarget, TransitionConfig, TransitionMode,
+    TransitionPlan, DEFAULT_DURATION_MS, MAX_DURATION_MS, MIN_DURATION_MS, RSS_GUARD_MB,
+    SKIP_FADE_MS,
+};
 pub use app_state::AppState;
 pub use discord::{DiscordManager, PresencePayload};
 pub use native_player::{NativePlayer, PlayerReport};
@@ -38,7 +43,8 @@ pub fn spawn_background_tasks(player: NativePlayer, config: media_session::Media
     });
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let ms = if publisher.is_mixing() { 60 } else { 250 };
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             publisher.publish_now();
         }
     });
