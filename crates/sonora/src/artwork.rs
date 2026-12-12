@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use image::GenericImageView;
 
-/// GPU-side cap for decoded cover textures (16 MB ≈ 45+ cards at 300²,
-/// or ~1,100 row thumbnails at 60²). Combined with viewport culling on
-/// lists and grids, this covers 2+ full screens without thrashing while
+/// GPU-side cap for decoded cover textures (10 MB ≈ 30 cards at 300²,
+/// or ~700 row thumbnails at 60²). Combined with viewport culling on
+/// lists and grids, this covers a full screen without thrashing while
 /// keeping GPU/driver shadow RAM low.
-const TEX_CAP: usize = 16 << 20;
+const TEX_CAP: usize = 10 << 20;
 
 /// Sized fetch for the dynamic background's raw source pixels. Matches
 /// Kawarp's `BLUR_SIZE = 128` (which immediately downsamples to 128² before
@@ -32,9 +32,9 @@ pub const DYN_PIXEL_SIZE: u32 = 128;
 const PALETTE_CAP: usize = 128;
 
 /// Cap concurrent artwork downloads + JPEG/PNG decodes so opening a dense
-/// grid never spikes 100+ simultaneous decoders across worker threads.
+/// grid never spikes simultaneous decoders across worker threads.
 static DECODE_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(6));
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(3));
 
 /// How long a failed URL stays dark before `get` tries again. A transient
 /// timeout must not pin the letter tile for the whole process.

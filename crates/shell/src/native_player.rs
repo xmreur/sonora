@@ -125,8 +125,36 @@ pub struct PlayerReport {
     /// Live loudness 0..1 for the dynamic background (see NativeStatus).
     #[serde(default)]
     pub energy: f32,
+    /// Active DJ mix progress in `0.0..=1.0` during a smooth track transition.
+    #[serde(default)]
+    pub mix_progress: Option<f32>,
+    #[serde(default)]
+    pub mix_from_title: Option<String>,
+    #[serde(default)]
+    pub mix_from_artist: Option<String>,
+    #[serde(default)]
+    pub mix_from_album: Option<String>,
+    #[serde(default)]
+    pub mix_from_art: Option<String>,
+    #[serde(default)]
+    pub mix_to_id: Option<String>,
+    #[serde(default)]
+    pub mix_to_title: Option<String>,
+    #[serde(default)]
+    pub mix_to_artist: Option<String>,
+    #[serde(default)]
+    pub mix_to_album: Option<String>,
+    #[serde(default)]
+    pub mix_to_art: Option<String>,
     #[serde(default)]
     pub detail: String,
+}
+
+#[derive(Clone, Default)]
+struct MixMetaPair {
+    from_meta: TrackMeta,
+    to_id: String,
+    to_meta: TrackMeta,
 }
 
 struct Inner {
@@ -135,6 +163,8 @@ struct Inner {
     queue: Mutex<Vec<QueueItem>>,
     index: Mutex<usize>,
     meta: Mutex<TrackMeta>,
+    /// Outgoing + incoming metadata while a transition is staged or actively mixing.
+    mix_pair: Mutex<Option<MixMetaPair>>,
     /// Last logged `(track_id, playing)` so the 500ms publish loop stays quiet.
     last_log: Mutex<(Option<String>, bool)>,
     /// Whether the idle skip was already logged for the current idle stretch.
@@ -205,6 +235,7 @@ impl NativePlayer {
                 queue: Mutex::new(Vec::new()),
                 index: Mutex::new(0),
                 meta: Mutex::new(TrackMeta::default()),
+                mix_pair: Mutex::new(None),
                 last_log: Mutex::new((None, false)),
                 idle_logged: Mutex::new(false),
                 inflight: Mutex::new(std::collections::HashSet::new()),
@@ -509,6 +540,9 @@ impl NativePlayer {
     fn silence_engine(&self, inner: &Inner) {
         inner.pipe_gen.fetch_add(1, Ordering::AcqRel);
         inner.wake_file();
+        if let Ok(mut mp) = inner.mix_pair.lock() {
+            *mp = None;
+        };
         if let Ok(g) = inner.engine.lock() {
             if let Some(e) = g.as_ref() {
                 let _ = e.stop();
@@ -538,6 +572,9 @@ impl NativePlayer {
         inner.wake_file();
         *inner.pipe_error.lock().map_err(|e| e.to_string())? = None;
         *inner.meta.lock().map_err(|e| e.to_string())? = meta.clone();
+        if let Ok(mut mp) = inner.mix_pair.lock() {
+            *mp = None;
+        };
         if let Ok(g) = inner.engine.lock() {
             if let Some(e) = g.as_ref() {
                 e.drop_current();
@@ -607,6 +644,181 @@ impl NativePlayer {
         Ok(())
     }
 
+    /// Smoothly transition from the live track into a PCM-cached `track_id`
+    /// using the dual-deck mixer (no silence/drop gap). Fails fast if `play_gen`
+    /// was superseded or the engine is gone.
+    pub fn transition_cached(
+        &self,
+        track_id: String,
+        meta: TrackMeta,
+        plan: am_playback::TransitionPlan,
+        play_gen: u64,
+    ) -> Result<(), String> {
+        let inner = self.inner()?;
+        if inner.play_gen.load(Ordering::Relaxed) != play_gen {
+            return Err(SUPERSEDED_MSG.into());
+        }
+        Self::ensure_engine(&inner)?;
+        inner.pipe_gen.fetch_add(1, Ordering::Relaxed);
+        inner.wake_file();
+        *inner.pipe_error.lock().map_err(|e| e.to_string())? = None;
+        let prev_meta = inner
+            .meta
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(mut mp) = inner.mix_pair.lock() {
+            *mp = Some(MixMetaPair {
+                from_meta: prev_meta,
+                to_id: track_id.clone(),
+                to_meta: meta.clone(),
+            });
+        }
+        *inner.meta.lock().map_err(|e| e.to_string())? = meta;
+        {
+            let g = inner.engine.lock().map_err(|e| e.to_string())?;
+            let engine = g.as_ref().ok_or_else(|| "audio engine gone".to_string())?;
+            engine
+                .transition_to_cached(track_id.clone(), plan)
+                .map_err(|e| e.to_string())?;
+        }
+        eprintln!(
+            "sonora native: transitioned to {track_id} ({:?}, out={}ms, in={}ms)",
+            plan.effective_mode, plan.out_ms, plan.in_ms
+        );
+        log_retention(&inner, "transition-hit");
+        self.publish_now();
+        Ok(())
+    }
+
+    /// Briefly fade out the active track on the outgoing deck (used when
+    /// `fade_on_skip` is enabled before a manual track jump).
+    pub fn fade_out_current(&self, duration_ms: u32) {
+        let Ok(inner) = self.inner() else {
+            return;
+        };
+        if let Ok(g) = inner.engine.lock() {
+            if let Some(e) = g.as_ref() {
+                e.fade_out_current(duration_ms);
+            }
+        };
+    }
+
+    /// Pre-open and stage `track_id` inside the live `MixSource` for a
+    /// sample-exact (0.00 ms jitter) handoff at `plan.trigger_at_ms`.
+    pub fn stage_transition_cached(
+        &self,
+        track_id: String,
+        to_meta: TrackMeta,
+        plan: am_playback::TransitionPlan,
+    ) -> Result<bool, String> {
+        let inner = self.inner()?;
+        let from_meta = inner
+            .meta
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let staged = {
+            let g = inner.engine.lock().map_err(|e| e.to_string())?;
+            let engine = g.as_ref().ok_or_else(|| "audio engine gone".to_string())?;
+            engine
+                .stage_transition_cached(track_id.clone(), plan)
+                .map_err(|e| e.to_string())?
+        };
+        if staged {
+            if let Ok(mut mp) = inner.mix_pair.lock() {
+                *mp = Some(MixMetaPair {
+                    from_meta,
+                    to_id: track_id,
+                    to_meta,
+                });
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Cancel any staged (not-yet-triggered) inline transition.
+    pub fn cancel_staged_transition(&self) {
+        let Ok(inner) = self.inner() else {
+            return;
+        };
+        if let Ok(g) = inner.engine.lock() {
+            if let Some(e) = g.as_ref() {
+                e.cancel_staged_transition();
+            }
+        };
+        if let Ok(mut mp) = inner.mix_pair.lock() {
+            *mp = None;
+        };
+    }
+
+    /// True when the audio engine is actively blending two tracks (triggers
+    /// 60 ms status publishing for silky UI animations).
+    pub fn is_mixing(&self) -> bool {
+        self.live_engine_status().mix_progress.is_some()
+    }
+
+    /// True while a staged inline transition is still waiting to cross `trigger_frame`.
+    pub fn inline_staged_pending(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return false;
+        };
+        let Ok(g) = inner.engine.lock() else {
+            return false;
+        };
+        g.as_ref()
+            .map(|e| e.inline_staged_pending())
+            .unwrap_or(false)
+    }
+
+    /// Update the active `TrackMeta` and publish status immediately after a
+    /// sample-exact inline handoff commits inside `MixSource`.
+    pub fn commit_inline_handoff(&self, meta: TrackMeta) -> Result<(), String> {
+        let inner = self.inner()?;
+        *inner.meta.lock().map_err(|e| e.to_string())? = meta;
+        log_retention(&inner, "inline-transition-hit");
+        self.publish_now();
+        Ok(())
+    }
+
+    /// Current play generation counter (used by staged transitions to abort
+    /// immediately if the user skips, stops, or starts another track).
+    pub fn play_gen(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map(|inner| inner.play_gen.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Direct, unbuffered live status from the audio engine (no 250 ms hub lag).
+    pub fn live_engine_status(&self) -> am_playback::audio::NativeStatus {
+        let Some(inner) = self.inner.as_ref() else {
+            return am_playback::audio::NativeStatus::default();
+        };
+        let Ok(g) = inner.engine.lock() else {
+            return am_playback::audio::NativeStatus::default();
+        };
+        g.as_ref().map(|e| e.status()).unwrap_or_default()
+    }
+
+    /// On-disk PCM file info `(track_id, path, meta)` for the live track, if available.
+    pub fn current_pcm_info(&self) -> Option<(String, std::path::PathBuf, am_playback::pcm_cache::PcmMeta)> {
+        let inner = self.inner.as_ref()?;
+        let g = inner.engine.lock().ok()?;
+        g.as_ref()?.current_pcm_info()
+    }
+
+    /// Whether the live audio source has already been consumed.
+    pub fn source_spent(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return true;
+        };
+        let Ok(g) = inner.engine.lock() else {
+            return false;
+        };
+        g.as_ref().map(|e| e.source_spent()).unwrap_or(true)
+    }
+
     /// Play a file from disk through the progressive mixer. No PCM cache
     /// write: those slots stay reserved for Apple tracks.
     pub fn start_file(
@@ -628,25 +840,41 @@ impl NativePlayer {
         Ok(())
     }
 
-    /// Background-prefetch the next 2 `ids` (resolve → decrypt →
-    /// decode-to-file) so Next starts with a warm PCM file. Serialized behind
-    /// a single-slot semaphore and generation-gated so rapid skips never
-    /// download/decode multiple tracks concurrently in RAM.
+    /// Acquire the single-slot background decode/download permit shared with
+    /// [`Self::prefetch`] so transition staging never downloads/decodes a track
+    /// concurrently with prefetch in RAM.
+    pub async fn acquire_prefetch_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let gate = self.inner.as_ref()?.prefetch_gate.clone();
+        gate.acquire_owned().await.ok()
+    }
+
+    /// Background-prefetch the next 1–2 `ids` (resolve → decrypt →
+    /// decode-to-file) so Next/transitions start with a warm PCM file.
+    /// Serialized per-track behind `prefetch_gate`, generation-gated, and
+    /// RSS-aware so rapid skips or high RAM never stack concurrent decodes.
     pub fn prefetch(&self, dev: String, mut_token: String, storefront: String, ids: Vec<String>) {
         let Some(inner) = self.inner.clone() else {
             return;
         };
         let gen = inner.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
         tokio::spawn(async move {
-            let Ok(_permit) = inner.prefetch_gate.clone().acquire_owned().await else {
-                return;
-            };
             let mut fetched = 0usize;
             for id in ids.into_iter() {
                 if inner.prefetch_gen.load(Ordering::Acquire) != gen {
                     break;
                 }
-                if fetched >= 2 {
+                let rss = am_playback::process_rss_mb();
+                if rss.is_some_and(|mb| mb >= am_playback::RSS_GUARD_MB) {
+                    break;
+                }
+                let max_tracks = if rss.is_some_and(|mb| mb >= 280) { 1 } else { 2 };
+                if fetched >= max_tracks {
+                    break;
+                }
+                let Ok(_permit) = inner.prefetch_gate.clone().acquire_owned().await else {
+                    return;
+                };
+                if inner.prefetch_gen.load(Ordering::Acquire) != gen {
                     break;
                 }
                 if am_playback::pcm_cache::is_cached(&id) {
@@ -662,6 +890,7 @@ impl NativePlayer {
                 }
                 let outcome = prefetch_one(&dev, &mut_token, &storefront, &id).await;
                 inner.inflight.lock().map(|mut g| g.remove(&id)).ok();
+                am_playback::audio::trim_allocator();
                 match outcome {
                     Ok(ms) => {
                         fetched += 1;
@@ -737,6 +966,9 @@ impl NativePlayer {
         inner.play_gen.fetch_add(1, Ordering::AcqRel);
         inner.pipe_gen.fetch_add(1, Ordering::AcqRel);
         inner.wake_file();
+        if let Ok(mut mp) = inner.mix_pair.lock() {
+            *mp = None;
+        };
         if let Ok(g) = inner.engine.try_lock() {
             if let Some(e) = g.as_ref() {
                 let _ = e.stop();
@@ -822,12 +1054,28 @@ impl NativePlayer {
     /// Build the current report from engine state + stored metadata.
     fn engine_report(&self) -> Option<PlayerReport> {
         let inner = self.inner.as_ref()?;
-        let (status, has_source) = {
+        let (status, has_source, staged_pending) = {
             let g = inner.engine.lock().ok()?;
             let engine = g.as_ref()?;
-            (engine.status(), engine.has_source())
+            (
+                engine.status(),
+                engine.has_source(),
+                engine.inline_staged_pending(),
+            )
         };
-        let meta = inner.meta.lock().ok()?;
+        let meta = inner.meta.lock().ok()?.clone();
+        let mix_pair = {
+            let mut g = inner.mix_pair.lock().ok()?;
+            if status.mix_progress.is_none() && !staged_pending {
+                // Mix finished and nothing staged -> free pair strings immediately.
+                *g = None;
+            }
+            if status.mix_progress.is_some() {
+                g.clone()
+            } else {
+                None
+            }
+        };
         let detail = inner
             .pipe_error
             .lock()
@@ -835,13 +1083,46 @@ impl NativePlayer {
             .and_then(|g| g.clone())
             .or_else(|| self.engine_error())
             .unwrap_or_default();
+
+        // During an active mix, keep outgoing metadata leading until the midpoint
+        // bass-swap downbeat (`p >= 0.50`), then switch active metadata to incoming.
+        let active_meta = match (&mix_pair, status.mix_progress) {
+            (Some(pair), Some(p)) if p < 0.50 => pair.from_meta.clone(),
+            (Some(pair), Some(_)) => pair.to_meta.clone(),
+            _ => meta,
+        };
+        let (
+            mix_from_title,
+            mix_from_artist,
+            mix_from_album,
+            mix_from_art,
+            mix_to_id,
+            mix_to_title,
+            mix_to_artist,
+            mix_to_album,
+            mix_to_art,
+        ) = match mix_pair {
+            Some(pair) => (
+                pair.from_meta.title,
+                pair.from_meta.artist,
+                pair.from_meta.album,
+                pair.from_meta.art_url,
+                Some(pair.to_id),
+                pair.to_meta.title,
+                pair.to_meta.artist,
+                pair.to_meta.album,
+                pair.to_meta.art_url,
+            ),
+            None => (None, None, None, None, None, None, None, None, None),
+        };
+
         Some(PlayerReport {
             playing: status.playing,
             track_id: status.track_id,
-            title: meta.title.clone(),
-            artist: meta.artist.clone(),
-            album: meta.album.clone(),
-            art_url: meta.art_url.clone(),
+            title: active_meta.title.clone(),
+            artist: active_meta.artist.clone(),
+            album: active_meta.album.clone(),
+            art_url: active_meta.art_url.clone(),
             os_next: 0,
             os_prev: 0,
             position_ms: status.position_ms,
@@ -852,9 +1133,19 @@ impl NativePlayer {
             duration_ms: if status.duration_ms > 0 {
                 status.duration_ms
             } else {
-                meta.duration_ms
+                active_meta.duration_ms
             },
             energy: status.energy,
+            mix_progress: status.mix_progress,
+            mix_from_title,
+            mix_from_artist,
+            mix_from_album,
+            mix_from_art,
+            mix_to_id,
+            mix_to_title,
+            mix_to_artist,
+            mix_to_album,
+            mix_to_art,
             detail,
             engine_has_source: has_source,
             ..PlayerReport::default()
@@ -1645,5 +1936,23 @@ mod tests {
         assert_eq!(n.status().os_replay, 0);
         n.resume_or_replay().unwrap();
         assert_eq!(n.status().os_replay, 1);
+    }
+
+    #[tokio::test]
+    async fn prefetch_permit_serializes_concurrent_callers() {
+        let n = NativePlayer::new();
+        let p1 = n.acquire_prefetch_permit().await.expect("first permit");
+        let n2 = n.clone();
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(25),
+            n2.acquire_prefetch_permit(),
+        )
+        .await;
+        assert!(blocked.is_err(), "second caller must wait while permit is held");
+        drop(p1);
+        assert!(
+            n.acquire_prefetch_permit().await.is_some(),
+            "permit should be available immediately after drop"
+        );
     }
 }

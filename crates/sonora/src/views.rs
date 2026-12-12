@@ -2969,6 +2969,31 @@ impl SonoraApp {
                     self.player.cancel_radio_retry();
                 }
             }
+            let tr_disabled = self.jam.is_guest();
+            ui.add_enabled_ui(!tr_disabled, |ui| {
+                let label = if self.settings.transition.mode.uses_duration() {
+                    format!(
+                        "{} {}s",
+                        self.settings.transition.mode.label(),
+                        self.settings.transition.clamped_duration_ms() / 1000
+                    )
+                } else {
+                    self.settings.transition.mode.label().to_string()
+                };
+                egui::ComboBox::from_id_salt("queue_transition_mode")
+                    .selected_text(label)
+                    .width(108.0)
+                    .show_ui(ui, |ui| {
+                        for &mode in shell::TransitionMode::ALL {
+                            ui.selectable_value(
+                                &mut self.settings.transition.mode,
+                                mode,
+                                mode.label(),
+                            )
+                            .on_hover_text(mode.description());
+                        }
+                    });
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(if count == 1 {
@@ -5209,6 +5234,70 @@ impl SonoraApp {
                 },
             );
         });
+        let tr_desc = self.settings.transition.mode.description();
+        settings_choice_row(
+            ui,
+            "transition-mode",
+            &mut self.settings.transition.mode,
+            "Track transitions",
+            &[
+                (shell::TransitionMode::Off, "Off"),
+                (shell::TransitionMode::Gapless, "Gapless"),
+                (shell::TransitionMode::Crossfade, "Crossfade"),
+                (shell::TransitionMode::FadeThrough, "Fade Through"),
+                (shell::TransitionMode::FilterSweep, "Filter Sweep"),
+                (shell::TransitionMode::SmartMix, "Smart Mix"),
+            ],
+            tr_desc,
+        );
+        if self.settings.transition.mode.uses_duration() {
+            settings_row(ui, |ui| {
+                let mut secs = (self.settings.transition.clamped_duration_ms() as f32) / 1000.0;
+                settings_columns(
+                    ui,
+                    |ui| {
+                        ui.label(RichText::new("Transition duration").size(14.0).color(c::TEXT));
+                        dim_note(ui, "Length of the overlap or fade between songs (1–20 s).");
+                    },
+                    |ui| {
+                        ui.spacing_mut().slider_width = 160.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut secs, 1.0..=20.0)
+                                    .step_by(0.5)
+                                    .suffix(" s")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.settings.transition.duration_ms = (secs * 1000.0).round() as u32;
+                        }
+                    },
+                );
+            });
+        }
+        if self.settings.transition.mode != shell::TransitionMode::Off {
+            settings_toggle(
+                ui,
+                &mut self.settings.transition.preserve_album_flow,
+                "Preserve album flow",
+                "Use gapless instead of overlapping consecutive tracks from the same album.",
+            );
+        }
+        if self.settings.transition.mode == shell::TransitionMode::SmartMix {
+            settings_toggle(
+                ui,
+                &mut self.settings.transition.allow_looping,
+                "Allow DJ beat looping",
+                "Seamlessly loop a 1–2 bar groove on abrupt outros or early-vocal intros so vocals never clash.",
+            );
+        }
+        settings_toggle(
+            ui,
+            &mut self.settings.transition.fade_on_skip,
+            "Smooth manual skips",
+            "Briefly fade out (150 ms) when skipping tracks manually instead of cutting immediately.",
+        );
     }
 
     fn settings_screen(&mut self, ui: &mut Ui) {

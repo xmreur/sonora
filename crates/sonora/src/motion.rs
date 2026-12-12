@@ -188,7 +188,12 @@ impl MotionUi {
             // Packaged installs (Windows setup, macOS .app) ship the runtime;
             // point GStreamer at their plugin dirs before the first init.
             crate::gst_bundle::ensure_plugin_path();
-            gstreamer::init().is_ok()
+            if gstreamer::init().is_ok() {
+                prefer_lightweight_video_decoders();
+                true
+            } else {
+                false
+            }
         })
     }
 
@@ -646,6 +651,11 @@ fn start(url: &str) -> Result<Decoder, String> {
         None
     });
     let wrap = gst::Pipeline::new();
+    // `deep-element-added` reaches inside `uridecodebin3`/`decodebin3` where
+    // `playbin3::element-setup` misses `avdec_h264` and `multiqueue`.
+    wrap.connect_deep_element_added(|_, _, element| {
+        limit_pipeline_memory(element);
+    });
     wrap.add(&play).map_err(|e| format!("pipeline add: {e}"))?;
     wrap.set_state(gst::State::Paused)
         .map_err(|e| format!("state: {e}"))?;
@@ -660,6 +670,42 @@ fn start(url: &str) -> Result<Decoder, String> {
     })
 }
 
+/// On Linux, GPU video decoders (`nvh264dec`, `vulkanh264dec`, VAAPI) pull
+/// CUDA/Vulkan/VA contexts (+100–160 MB RSS) only to download every 768p@24fps
+/// cover frame back to CPU RAM for `appsink`. When `avdec_h264` is installed,
+/// demote those heavy GPU decoders to `Rank::NONE` so `playbin3` uses single-
+/// threaded CPU libav (~10 MB RSS, <1% CPU) without ever dlopening libcuda.
+#[cfg(target_os = "linux")]
+fn prefer_lightweight_video_decoders() {
+    let reg = gst::Registry::get();
+    if reg
+        .find_feature("avdec_h264", gst::ElementFactory::static_type())
+        .is_none()
+    {
+        return;
+    }
+    for name in [
+        "nvh264dec",
+        "nvh265dec",
+        "nvh264sldec",
+        "nvh265sldec",
+        "vah264dec",
+        "vah265dec",
+        "vaapih264dec",
+        "vaapih265dec",
+        "vaapidecodebin",
+        "vulkanh264dec",
+        "vulkanh265dec",
+    ] {
+        if let Some(feat) = reg.find_feature(name, gst::ElementFactory::static_type()) {
+            feat.set_rank(gst::Rank::NONE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prefer_lightweight_video_decoders() {}
+
 /// Set a GObject property from a string when the element actually has it.
 fn set_str(element: &gst::Element, name: &str, value: &str) {
     if element.find_property(name).is_some() {
@@ -670,19 +716,22 @@ fn set_str(element: &gst::Element, name: &str, value: &str) {
 /// Shrink the queues and decoder thread pools playbin inserts. Adaptive
 /// demuxers keep 30s of segments and FFmpeg `avdec_*` defaults to `nproc`
 /// frame-decode threads (~60-100 MB DPB on 16-core hosts); a 768p@24fps
-/// cover loop only needs 2 threads and a short lookahead.
+/// cover loop only needs 1 thread and a short lookahead.
 fn limit_pipeline_memory(element: &gst::Element) {
     if let Some(factory) = element.factory() {
         let name = factory.name();
-        if name == "multiqueue" || name == "queue" || name == "queue2" {
-            set_str(element, "max-size-buffers", "2");
+        if name == "queue" || name == "queue2" {
+            set_str(element, "max-size-buffers", "4");
+            set_str(element, "max-size-bytes", "2097152");
+            set_str(element, "max-size-time", "1000000000");
+        } else if name == "multiqueue" {
             set_str(element, "max-size-bytes", "2097152");
             set_str(element, "max-size-time", "1000000000");
         } else if name.starts_with("avdec_") {
-            set_str(element, "max-threads", "2");
+            set_str(element, "max-threads", "1");
         }
     }
-    set_str(element, "max-buffering-time", "2000000000");
+    set_str(element, "max-buffering-time", "1000000000");
 }
 
 /// Copy and center-crop one RGBA frame directly into a square `ColorImage`

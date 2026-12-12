@@ -1904,6 +1904,288 @@ pub async fn player_play(
     let provider = native_provider(state, dev);
     native_play(state, provider, items, start).await
 }
+
+/// Ensure `next` is decoded into `pcm_cache` (handling local files, downloaded
+/// tracks, library `i.*` IDs, and uncached catalog tracks), returning the
+/// resolved PCM cache key.
+async fn ensure_transition_pcm(state: &AppState, next: &QueueItem) -> Result<String, String> {
+    // Fast path: already decoded on disk (zero locking or download work).
+    if am_playback::pcm_cache::is_cached(&next.id) {
+        return Ok(next.id.clone());
+    }
+
+    // Serialize behind `prefetch_gate` so we never download/decode a track
+    // concurrently with background `prefetch()` (which would double RAM peaks)
+    // and immediately hit the cache if `prefetch()` just finished this track.
+    let _permit = state.native.acquire_prefetch_permit().await;
+
+    // 1. Local library audio file (`kind == "file"`).
+    if next.kind == "file" {
+        let track = state
+            .files
+            .get(&next.id)
+            .ok_or_else(|| "local file missing".to_string())?;
+        let key = next.id.clone();
+        let path = track.path.clone();
+        if !am_playback::pcm_cache::is_cached(&key) {
+            let k = key.clone();
+            tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_audio_file(k, &path))
+                .await
+                .map_err(|e| format!("prime file task: {e}"))?
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(key);
+    }
+
+    // 2. Re-check cache after acquiring permit (prefetch may have just landed it).
+    if am_playback::pcm_cache::is_cached(&next.id) {
+        return Ok(next.id.clone());
+    }
+
+    // 3. Downloaded track on disk (by raw id).
+    if let Some(entry) = state.downloads.entry(&next.id) {
+        let path = crate::downloads::audio_path(&state.downloads.root(), &entry.id);
+        let key = entry.id.clone();
+        if !am_playback::pcm_cache::is_cached(&key) {
+            let k = key.clone();
+            tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_audio_file(k, &path))
+                .await
+                .map_err(|e| format!("prime download task: {e}"))?
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(key);
+    }
+
+    // 4. Catalog / library track: resolve `i.*` -> catalog id first (so we hit
+    //    `prefetch_one`'s cache key!), check downloads/pcm_cache again, and
+    //    if still missing, stream-decrypt into `pcm_cache` on demand.
+    let dev = resolve_developer_token(state).await?;
+    let provider = native_provider(state, dev);
+    let mut_token = provider
+        .music_user_token()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| "no MUT".to_string())?;
+    let storefront = resolve_storefront(state, &provider).await;
+    let client = ApiClient::new(&provider, &storefront).map_err(|e| e.to_string())?;
+    let resolved_id = resolve_song_id(&client, &next.id).await;
+
+    if am_playback::pcm_cache::is_cached(&resolved_id) {
+        return Ok(resolved_id);
+    }
+    if let Some(entry) = state.downloads.entry(&resolved_id) {
+        let path = crate::downloads::audio_path(&state.downloads.root(), &entry.id);
+        let key = entry.id.clone();
+        if !am_playback::pcm_cache::is_cached(&key) {
+            let k = key.clone();
+            tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_audio_file(k, &path))
+                .await
+                .map_err(|e| format!("prime download task: {e}"))?
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(key);
+    }
+
+    let bytes = am_playback::stream::resolve_and_decrypt(&resolved_id, &mut_token)
+        .await
+        .map_err(|e| e.to_string())?;
+    let key = resolved_id.clone();
+    tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_file(key, bytes))
+        .await
+        .map_err(|e| format!("prime stream task: {e}"))?
+        .map_err(|e| e.to_string())?;
+    Ok(resolved_id)
+}
+
+/// Stage and execute a precision-timed smooth transition into `next`.
+///
+/// Called ~6–20 s before the end of the current track:
+/// 1. Resolves `next` (catalog, library `i.*`, downloaded, or local file) into `pcm_cache`.
+/// 2. Runs disk-streaming boundary / BPM / beat-grid / Camelot key analysis on both
+///    outgoing and incoming PCM files (~20 KB transient, 0 retained RAM).
+/// 3. Waits with ~15 ms precision against `NativeEngine`'s live position until the
+///    exact `plan.trigger_at_ms` (aborting immediately on skip/stop/seek-back).
+/// 4. Commits the dual-deck transition atomically and prefetches the next 2 tracks.
+#[allow(clippy::too_many_arguments)]
+pub async fn player_transition_next(
+    state: &AppState,
+    next: QueueItem,
+    ahead: Vec<QueueItem>,
+    album: Option<String>,
+    art_url: Option<String>,
+    duration_ms: Option<u64>,
+    config: am_playback::TransitionConfig,
+    same_album: bool,
+    last_lyric_end_ms: Option<u64>,
+) -> Result<PlayResult, String> {
+    if config.mode == am_playback::TransitionMode::Off {
+        return Err("transitions disabled".into());
+    }
+    let start_gen = state.native.play_gen();
+    let start_status = state.native.live_engine_status();
+    let outgoing_id = start_status
+        .track_id
+        .clone()
+        .ok_or_else(|| "no active track".to_string())?;
+
+    // 1. Ensure incoming track is ready in `pcm_cache`.
+    let resolved_id = ensure_transition_pcm(state, &next).await?;
+    if state.native.play_gen() != start_gen {
+        return Err(native_player::SUPERSEDED_MSG.into());
+    }
+
+    // 2. Analyze outgoing + incoming PCM files on a blocking thread.
+    let out_info = state.native.current_pcm_info();
+    let fallback_out_dur = start_status.duration_ms;
+    let scan_id = resolved_id.clone();
+    let (pcm_meta, plan) = tokio::task::spawn_blocking(move || {
+        let in_meta = am_playback::pcm_cache::probe(&scan_id)
+            .ok_or_else(|| "pcm miss".to_string())?;
+        let in_path = am_playback::pcm_cache::final_path(&scan_id);
+        let out_ref = out_info.as_ref().map(|(_, p, m)| (p.as_path(), m));
+        let plan = am_playback::TransitionPlan::build(
+            config,
+            same_album,
+            out_ref,
+            Some((in_path.as_path(), &in_meta)),
+            fallback_out_dur,
+            last_lyric_end_ms,
+        );
+        am_playback::audio::trim_allocator();
+        Ok::<_, String>((in_meta, plan))
+    })
+    .await
+    .map_err(|e| format!("transition scan task: {e}"))??;
+
+    eprintln!(
+        "sonora native: staged {:?} -> {} (trigger={}ms, drum_end={}ms, out={}ms, in={}ms, rate={:.3}, gain={:.2}, loop={:?}x{}, echo={}ms, bpm={:.1}->{:.1}, harmonic={}, lyric_end={:?}, rss={:?}MB)",
+        plan.effective_mode,
+        resolved_id,
+        plan.trigger_at_ms,
+        plan.drum_end_ms,
+        plan.out_ms,
+        plan.in_ms,
+        plan.incoming_start_rate,
+        plan.incoming_gain_start,
+        plan.loop_spec.target,
+        plan.loop_spec.repeats,
+        plan.out_echo_ms,
+        plan.bpm_out,
+        plan.bpm_in,
+        plan.harmonic_match,
+        last_lyric_end_ms,
+        am_playback::process_rss_mb(),
+    );
+
+    let track_meta = native_player::TrackMeta {
+        title: next.title.clone(),
+        artist: next.artist.clone(),
+        album: album.clone(),
+        art_url: art_url.clone(),
+        duration_ms: duration_ms.unwrap_or(pcm_meta.duration_ms),
+    };
+
+    // 3. Prefer sample-exact inline staging inside `MixSource` (0.00 ms jitter).
+    //    Falls back to precision-wait + dual-deck handoff for `Prog` tracks or
+    //    sample-rate mismatches.
+    let inline_staged = state
+        .native
+        .stage_transition_cached(resolved_id.clone(), track_meta.clone(), plan)
+        .unwrap_or(false);
+
+    if inline_staged {
+        // Wait for `MixSource` to cross `trigger_frame` and reach midpoint promotion (`p >= 0.50`).
+        loop {
+            if state.native.play_gen() != start_gen {
+                state.native.cancel_staged_transition();
+                return Err(native_player::SUPERSEDED_MSG.into());
+            }
+            let live = state.native.live_engine_status();
+            if !state.native.inline_staged_pending()
+                && live.track_id.as_deref() == Some(resolved_id.as_str())
+            {
+                // Midpoint handoff promoted inside `NativeEngine`!
+                let mut next_item = next;
+                next_item.id = resolved_id.clone();
+                let mut queue = Vec::with_capacity(1 + ahead.len());
+                queue.push(next_item);
+                queue.extend(ahead);
+                state.native.set_queue(queue, 0)?;
+                state.native.commit_inline_handoff(track_meta)?;
+                prefetch_ids(state, state.native.upcoming(2)).await;
+                return Ok(PlayResult {
+                    track_id: resolved_id,
+                    message: format!("Transitioned ({})", plan.effective_mode.label()),
+                });
+            }
+            if live.track_id.as_deref() != Some(outgoing_id.as_str()) {
+                state.native.cancel_staged_transition();
+                return Err("outgoing track changed".into());
+            }
+            let stage_guard = config.stage_lead_ms(same_album).saturating_add(6_000);
+            if live.playing
+                && live.mix_progress.is_none()
+                && live.position_ms.saturating_add(stage_guard) < plan.trigger_at_ms
+            {
+                state.native.cancel_staged_transition();
+                return Err("sought back".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
+
+    // Fallback for `Prog` tracks / sample-rate changes: precision wait + dual-deck swap.
+    loop {
+        if state.native.play_gen() != start_gen {
+            return Err(native_player::SUPERSEDED_MSG.into());
+        }
+        let live = state.native.live_engine_status();
+        if live.track_id.as_deref() != Some(outgoing_id.as_str()) {
+            return Err("outgoing track changed".into());
+        }
+        if state.native.source_spent() {
+            break;
+        }
+        if !live.playing {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            continue;
+        }
+        let stage_guard = config.stage_lead_ms(same_album).saturating_add(6_000);
+        if live.position_ms.saturating_add(stage_guard) < plan.trigger_at_ms {
+            return Err("sought back".into());
+        }
+        if live.position_ms.saturating_add(15) >= plan.trigger_at_ms {
+            break;
+        }
+        let wait_ms = plan
+            .trigger_at_ms
+            .saturating_sub(live.position_ms)
+            .saturating_sub(10)
+            .clamp(8, 25);
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+    }
+
+    if state.native.play_gen() != start_gen {
+        return Err(native_player::SUPERSEDED_MSG.into());
+    }
+
+    // 4. Commit the dual-deck handoff.
+    let play_gen = state.native.claim_play()?;
+    let mut next_item = next;
+    next_item.id = resolved_id.clone();
+    let mut queue = Vec::with_capacity(1 + ahead.len());
+    queue.push(next_item);
+    queue.extend(ahead);
+    state.native.set_queue(queue, 0)?;
+
+    state
+        .native
+        .transition_cached(resolved_id.clone(), track_meta, plan, play_gen)?;
+    prefetch_ids(state, state.native.upcoming(2)).await;
+    Ok(PlayResult {
+        track_id: resolved_id,
+        message: format!("Transitioned ({})", plan.effective_mode.label()),
+    })
+}
 /// Warm the player at boot: prefetch the bearer token + CDM in the
 /// background (first play then skips the ~20MB download + scrape).
 pub async fn player_warmup(_state: &AppState) -> Result<u16, String> {

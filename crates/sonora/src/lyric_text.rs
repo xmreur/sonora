@@ -50,21 +50,27 @@ struct Entry {
 
 struct Slot {
     entry: Entry,
+    bytes: usize,
     stamp: u64,
 }
 
 struct LyricCache {
     map: HashMap<Key, Slot>,
+    bytes: usize,
     clock: u64,
 }
 
 /// Glyphs on screen at once, plus a few lines of scrollback. A karaoke
 /// step used to be its own texture; the cap is on distinct text now.
 const CACHE_CAP: usize = 64;
+/// Byte ceiling alongside [`CACHE_CAP`] so wide HiDPI fullscreen lines
+/// cannot accumulate tens of MB of GPU/driver shadow memory.
+const CACHE_BYTES_CAP: usize = 6 << 20;
 
 static CACHE: std::sync::LazyLock<Mutex<LyricCache>> = std::sync::LazyLock::new(|| {
     Mutex::new(LyricCache {
         map: HashMap::new(),
+        bytes: 0,
         clock: 0,
     })
 });
@@ -74,12 +80,13 @@ fn cache() -> std::sync::MutexGuard<'static, LyricCache> {
 }
 
 /// Drop cached supersampled lyric glyph textures (e.g. when leaving the
-/// lyrics/fullscreen surfaces or hiding to tray).
+/// lyrics/fullscreen surfaces, switching tracks, or hiding to tray).
 pub fn clear_cache() {
     let mut guard = cache();
     if !guard.map.is_empty() {
         guard.map.clear();
         guard.map.shrink_to_fit();
+        guard.bytes = 0;
     }
 }
 
@@ -174,6 +181,7 @@ fn cached(painter: &Painter, text: &str, pt: f32) -> Option<Glyph> {
         }
     }
     let run = raster(text, pt, ppp, Color32::WHITE, None)?;
+    let entry_bytes = run.image.width() * run.image.height() * 4;
     let tex = painter
         .ctx()
         .load_texture("lyric", run.image, TextureOptions::LINEAR);
@@ -183,25 +191,34 @@ fn cached(painter: &Painter, text: &str, pt: f32) -> Option<Glyph> {
         offset: run.offset,
     };
     let mut guard = cache();
-    guard.clock += 1;
+    guard.clock = guard.clock.wrapping_add(1);
     let stamp = guard.clock;
-    if guard.map.len() >= CACHE_CAP {
-        if let Some(old) = guard
+    while !guard.map.is_empty()
+        && (guard.map.len() >= CACHE_CAP || guard.bytes + entry_bytes > CACHE_BYTES_CAP)
+    {
+        let Some(old) = guard
             .map
             .iter()
             .min_by_key(|(_, slot)| slot.stamp)
             .map(|(k, _)| k.clone())
-        {
-            guard.map.remove(&old);
+        else {
+            break;
+        };
+        if let Some(dropped) = guard.map.remove(&old) {
+            guard.bytes = guard.bytes.saturating_sub(dropped.bytes);
         }
     }
-    guard.map.insert(
+    if let Some(prev) = guard.map.insert(
         key,
         Slot {
             entry: entry.clone(),
+            bytes: entry_bytes,
             stamp,
         },
-    );
+    ) {
+        guard.bytes = guard.bytes.saturating_sub(prev.bytes);
+    }
+    guard.bytes += entry_bytes;
     Some(glyph_of(entry))
 }
 
@@ -505,5 +522,40 @@ mod tests {
             ink as f32 > pt * 0.6,
             "cap height {ink}px is too small for a {pt}pt em"
         );
+    }
+
+    #[test]
+    fn clear_cache_resets_tracked_bytes() {
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "t",
+            ColorImage::filled([16, 16], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        {
+            let mut guard = cache();
+            guard.map.insert(
+                Key {
+                    text: "byte-cap-test".into(),
+                    pt_q: 320,
+                    ppp_q: 100,
+                },
+                Slot {
+                    entry: Entry {
+                        tex,
+                        tex_size: Vec2::new(16.0, 16.0),
+                        offset: Vec2::ZERO,
+                    },
+                    bytes: 16 * 16 * 4,
+                    stamp: 1,
+                },
+            );
+            guard.bytes += 16 * 16 * 4;
+            assert!(guard.bytes >= 16 * 16 * 4);
+        }
+        clear_cache();
+        let guard = cache();
+        assert!(guard.map.is_empty());
+        assert_eq!(guard.bytes, 0);
     }
 }

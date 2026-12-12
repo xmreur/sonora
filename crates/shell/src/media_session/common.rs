@@ -139,6 +139,7 @@ mod tests {
             duration_ms: 180_000,
             energy: 0.0,
             detail: String::new(),
+            ..PlayerReport::default()
         }
     }
 

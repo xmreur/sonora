@@ -164,6 +164,16 @@ impl Default for ImmersiveUi {
 }
 
 impl ImmersiveUi {
+    /// Drop retained fullscreen video/crossfade texture handles when leaving
+    /// fullscreen or hiding to tray so the GPU texture can actually free.
+    pub fn release_textures(&mut self) {
+        self.blend_last = None;
+        self.blend_prev = None;
+        self.blend_mix = 0.0;
+        self.blend_swap = 1.0;
+        self.blend_track = None;
+    }
+
     /// Adopt a newly-extracted palette for `art` (old
     /// `updateImmersivePalette` + `updateAmbient`): start a 1.2s tween from
     /// the currently-rendered colors, and set the ambient glow + light-bg
@@ -984,7 +994,8 @@ impl SonoraApp {
     /// skipping continuous repaints avoids spinning the GPU/OpenGL driver
     /// at monitor refresh rate.
     pub fn fullscreen_needs_repaint(&self) -> bool {
-        if self.fs.tween.is_some()
+        if self.player.mix_vis.active
+            || self.fs.tween.is_some()
             || self.fs.blend_prev.is_some()
             || (self.fs.blend_mix > 0.001 && self.fs.blend_mix < 0.999)
         {
@@ -1122,7 +1133,17 @@ impl SonoraApp {
             kawarp::reset();
             return false;
         }
-        let Some(a) = art else {
+        // During an active DJ mix, feed Track B's artwork to Kawarp immediately
+        // and lock Kawarp's shader blend directly to `mix_vis.progress` (0..1)
+        // so the dynamic background morphs smoothly across the full mix!
+        let target_art = if self.player.mix_vis.active {
+            kawarp::set_mix_override(Some(self.player.mix_vis.progress));
+            self.player.mix_vis.to_art.as_deref().or(art)
+        } else {
+            kawarp::set_mix_override(None);
+            art
+        };
+        let Some(a) = target_art else {
             return kawarp::has_image();
         };
         let pixels = {
@@ -1304,20 +1325,59 @@ impl SonoraApp {
         } else {
             None
         };
-        let still_tex = if let Some(a) = &art {
-            self.covers.pin(a, 800);
-            if let Some(f) = &art_fallback {
-                self.covers.pin(f, 800);
-            }
-            let ctx = ui.ctx().clone();
-            self.covers
-                .get_fallback(&ctx, &self.backend, a, art_fallback.as_deref(), 800)
+        let need_still = cover_shown
+            && motion_front.is_none()
+            && (mix <= 0.001
+                || (self.fs.blend_last.is_none() && self.fs.blend_prev.is_none()));
+        let still_tex = if need_still {
+            art.as_deref().and_then(|a| {
+                self.covers.pin(a, 600);
+                if let Some(f) = &art_fallback {
+                    self.covers.pin(f, 600);
+                }
+                let ctx = ui.ctx().clone();
+                self.covers
+                    .get_fallback(&ctx, &self.backend, a, art_fallback.as_deref(), 600)
+            })
         } else {
             None
         };
         let t_cover = Instant::now();
         if cover_shown {
-            if let Some(tex) = motion_front {
+            if self.player.mix_vis.active && mix <= 0.001 {
+                // Apple Music AutoMix fullscreen cover cross-dissolve + gentle depth glide.
+                let blend = widgets::smoothstep(0.30, 0.70, self.player.mix_vis.progress);
+                let ctx = ui.ctx().clone();
+                let from_tex = self
+                    .player
+                    .mix_vis
+                    .from_art
+                    .as_deref()
+                    .and_then(|u| self.covers.get(&ctx, &self.backend, u, 600))
+                    .or_else(|| still_tex.clone());
+                let to_tex = self
+                    .player
+                    .mix_vis
+                    .to_art
+                    .as_deref()
+                    .and_then(|u| self.covers.get(&ctx, &self.backend, u, 600));
+                if let Some(tex) = &from_tex {
+                    let s = 1.0 - 0.04 * blend;
+                    let r = Rect::from_center_size(
+                        cover_rect.center() + vec2(-cover_rect.width() * 0.04 * blend, 0.0),
+                        cover_rect.size() * s,
+                    );
+                    widgets::paint_cover_alpha(ui.painter(), r, tex, 20.0, 1.0 - blend);
+                }
+                if let Some(tex) = &to_tex {
+                    let s = 1.04 - 0.04 * blend;
+                    let r = Rect::from_center_size(
+                        cover_rect.center() + vec2(cover_rect.width() * 0.04 * (1.0 - blend), 0.0),
+                        cover_rect.size() * s,
+                    );
+                    widgets::paint_cover_alpha(ui.painter(), r, tex, 20.0, blend);
+                }
+            } else if let Some(tex) = motion_front {
                 crate::widgets::paint_cover(ui.painter(), cover_rect, &tex, 20.0);
             } else if mix <= 0.001 {
                 if let Some(tex) = still_tex {
@@ -1374,12 +1434,60 @@ impl SonoraApp {
         self.fs.scrim_ms = lerp(self.fs.scrim_ms, elapsed_ms(t), 0.1);
 
         let t = Instant::now();
-        self.render_im_meta(ui, meta_rect, mix, &title, &artist, &album);
+        let (im_title, im_artist, im_album, im_meta_alpha, im_slide_y) =
+            if self.player.mix_vis.active {
+                let p = self.player.mix_vis.progress;
+                if p < 0.50 {
+                    let fade = 1.0 - widgets::smoothstep(0.40, 0.50, p);
+                    (
+                        self.player.mix_vis.from_title.clone(),
+                        self.player.mix_vis.from_artist.clone(),
+                        self.player.mix_vis.from_album.clone(),
+                        fade,
+                        -6.0 * (1.0 - fade),
+                    )
+                } else {
+                    let fade = widgets::smoothstep(0.50, 0.62, p);
+                    (
+                        self.player.mix_vis.to_title.clone(),
+                        self.player.mix_vis.to_artist.clone(),
+                        self.player.mix_vis.to_album.clone(),
+                        fade,
+                        6.0 * (1.0 - fade),
+                    )
+                }
+            } else {
+                (title, artist, album, 1.0, 0.0)
+            };
+        self.render_im_meta(
+            ui,
+            meta_rect.translate(vec2(0.0, im_slide_y)),
+            mix,
+            &im_title,
+            &im_artist,
+            &im_album,
+            im_meta_alpha,
+        );
         self.fs.meta_ms = lerp(self.fs.meta_ms, elapsed_ms(t), 0.1);
 
         let t = Instant::now();
         if show_lyrics {
-            self.fs_lyrics(ui, lyrics_rect, pos_ms, mix < 0.5 && (!split || vertical));
+            let lyrics_alpha = if self.player.mix_vis.active {
+                let p = self.player.mix_vis.progress;
+                if p < 0.50 {
+                    1.0 - widgets::smoothstep(0.05, 0.42, p)
+                } else {
+                    widgets::smoothstep(0.58, 0.92, p)
+                }
+            } else {
+                1.0
+            };
+            if lyrics_alpha > 0.02 {
+                ui.scope(|ui| {
+                    ui.set_opacity(lyrics_alpha);
+                    self.fs_lyrics(ui, lyrics_rect, pos_ms, mix < 0.5 && (!split || vertical));
+                });
+            }
         }
         self.fs.lyrics_ms = lerp(self.fs.lyrics_ms, elapsed_ms(t), 0.1);
 
@@ -1596,8 +1704,9 @@ impl SonoraApp {
     /// keeps the transition itself at the display rate.
     fn fs_warm_meta(&mut self, ui: &egui::Ui, title: &str, artist: &str, album: &str, mix: f32) {
         const STEPS: u8 = 8; // 36→22 px in 2 px quantized steps
-                             // Never compete with the animation this is meant to smooth.
-        if mix > 0.001 && mix < 0.999 {
+        // Never compete with the animation, and never bloat the permanent font
+        // atlas with 36..24 px glyphs while already settled in blended mode.
+        if mix > 0.001 {
             return;
         }
         let key = (title.to_owned(), artist.to_owned(), album.to_owned());
@@ -1643,7 +1752,12 @@ impl SonoraApp {
         title: &str,
         artist: &str,
         album: &str,
+        alpha: f32,
     ) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            return;
+        }
         let align = if mix < 0.5 {
             egui::Align::Center
         } else {
@@ -1658,21 +1772,21 @@ impl SonoraApp {
         ui.add(egui::Label::new(
             RichText::new(title)
                 .font(fonts::strong_font(qfont(lerp(36.0, 22.0, mix))))
-                .color(c::TEXT),
+                .color(c::TEXT.gamma_multiply(alpha)),
         ));
         if !artist.is_empty() {
             let resp = ui.add(
                 egui::Label::new(
                     RichText::new(artist)
                         .size(qfont(lerp(18.0, 14.0, mix)))
-                        .color(Color32::from_white_alpha(220)),
+                        .color(Color32::from_white_alpha(220).gamma_multiply(alpha)),
                 )
                 .sense(Sense::click()),
             );
             if resp.hovered() {
                 ui.painter().line_segment(
                     [resp.rect.left_bottom(), resp.rect.right_bottom()],
-                    Stroke::new(1.0, Color32::from_white_alpha(220)),
+                    Stroke::new(1.0, Color32::from_white_alpha(220).gamma_multiply(alpha)),
                 );
             }
             if resp.clicked() {
@@ -1685,14 +1799,21 @@ impl SonoraApp {
                 egui::Label::new(
                     RichText::new(album)
                         .size(qfont(lerp(14.0, 13.0, mix)))
-                        .color(Color32::from_white_alpha(if mix > 0.5 { 190 } else { 153 })),
+                        .color(
+                            Color32::from_white_alpha(if mix > 0.5 { 190 } else { 153 })
+                                .gamma_multiply(alpha),
+                        ),
                 )
                 .sense(Sense::click()),
             );
             if resp.hovered() {
                 ui.painter().line_segment(
                     [resp.rect.left_bottom(), resp.rect.right_bottom()],
-                    Stroke::new(1.0, Color32::from_white_alpha(190)),
+                    Stroke::new(
+                        1.0,
+                        Color32::from_white_alpha(if mix > 0.5 { 190 } else { 153 })
+                            .gamma_multiply(alpha),
+                    ),
                 );
             }
             if resp.clicked() {
@@ -1788,46 +1909,65 @@ impl SonoraApp {
             }
         });
 
-        // Position / seek / duration.
+        // Position / seek / duration (or animated Apple Music "Mixing" bar).
         ui.add_space(12.0);
-        ui.label(
-            RichText::new(widgets::fmt_time(pos_ms))
-                .size(12.0)
-                .color(c::DIM)
-                .monospace(),
-        );
-        let seek_w = (ui.available_width() - 200.0).max(120.0);
-        if !self.player.seeking {
-            self.seek = if dur_ms > 0 {
-                (pos_ms as f32 / dur_ms as f32 * 1000.0).clamp(0.0, 1000.0)
-            } else {
-                0.0
-            };
-        }
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = seek_w;
-            let resp = ui.add_enabled(
-                dur_ms > 0,
-                egui::Slider::new(&mut self.seek, 0.0..=1000.0).show_value(false),
+        if self.player.mix_vis.active {
+            ui.label(
+                RichText::new("Mixing")
+                    .size(12.0)
+                    .strong()
+                    .color(c::ACCENT2),
             );
-            // Named for screen readers (see the player bar's seek slider).
-            let resp = resp.on_hover_text("Seek");
-            if resp.drag_started() {
-                self.player.seeking = true;
+            let seek_w = (ui.available_width() - 200.0).max(120.0);
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(seek_w, 16.0), Sense::hover());
+            let t = ui.input(|i| i.time);
+            widgets::paint_mixing_bar(ui.painter(), bar_rect, self.player.mix_vis.progress, t);
+            ui.label(
+                RichText::new(widgets::fmt_time(dur_ms))
+                    .size(12.0)
+                    .color(c::DIM)
+                    .monospace(),
+            );
+        } else {
+            ui.label(
+                RichText::new(widgets::fmt_time(pos_ms))
+                    .size(12.0)
+                    .color(c::DIM)
+                    .monospace(),
+            );
+            let seek_w = (ui.available_width() - 200.0).max(120.0);
+            if !self.player.seeking {
+                self.seek = if dur_ms > 0 {
+                    (pos_ms as f32 / dur_ms as f32 * 1000.0).clamp(0.0, 1000.0)
+                } else {
+                    0.0
+                };
             }
-            if resp.drag_stopped() && self.player.seeking {
-                self.player.seeking = false;
-                let ms = (self.seek / 1000.0 * dur_ms as f32) as u64;
-                let ctx = ui.ctx().clone();
-                self.on_seek(&ctx, ms);
-            }
-        });
-        ui.label(
-            RichText::new(widgets::fmt_time(dur_ms))
-                .size(12.0)
-                .color(c::DIM)
-                .monospace(),
-        );
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = seek_w;
+                let resp = ui.add_enabled(
+                    dur_ms > 0,
+                    egui::Slider::new(&mut self.seek, 0.0..=1000.0).show_value(false),
+                );
+                // Named for screen readers (see the player bar's seek slider).
+                let resp = resp.on_hover_text("Seek");
+                if resp.drag_started() {
+                    self.player.seeking = true;
+                }
+                if resp.drag_stopped() && self.player.seeking {
+                    self.player.seeking = false;
+                    let ms = (self.seek / 1000.0 * dur_ms as f32) as u64;
+                    let ctx = ui.ctx().clone();
+                    self.on_seek(&ctx, ms);
+                }
+            });
+            ui.label(
+                RichText::new(widgets::fmt_time(dur_ms))
+                    .size(12.0)
+                    .color(c::DIM)
+                    .monospace(),
+            );
+        }
 
         // Volume.
         ui.add_space(6.0);

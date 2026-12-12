@@ -396,6 +396,10 @@ pub struct Settings {
     /// Shuffle mode: the upcoming queue plays in random order, each
     /// track exactly once per pass; off restores playlist order.
     pub shuffle: bool,
+    /// Optional smooth track-to-track transition mode and timing.
+    /// Missing from older settings files, so it defaults to Off.
+    #[serde(default)]
+    pub transition: shell::TransitionConfig,
     pub volume: f32,
     // Auth
     pub advanced_auth: bool,
@@ -465,6 +469,7 @@ impl Default for Settings {
             loop_one: false,
             loop_queue: false,
             shuffle: false,
+            transition: shell::TransitionConfig::default(),
             volume: 80.0,
             advanced_auth: false,
             check_updates: true,
@@ -2434,7 +2439,46 @@ impl SonoraApp {
                             art_px,
                         )
                     });
-                    if let Some(tex) = &bar_cover {
+                    if self.player.mix_vis.active {
+                        let p = self.player.mix_vis.progress;
+                        let blend = widgets::smoothstep(0.32, 0.68, p);
+                        let from_tex = self
+                            .player
+                            .mix_vis
+                            .from_art
+                            .as_deref()
+                            .and_then(|u| self.covers.get(ui.ctx(), &self.backend, u, art_px))
+                            .or_else(|| bar_cover.clone());
+                        let to_tex = self
+                            .player
+                            .mix_vis
+                            .to_art
+                            .as_deref()
+                            .and_then(|u| self.covers.get(ui.ctx(), &self.backend, u, art_px));
+                        if let Some(tex) = &from_tex {
+                            let s = 1.0 - 0.06 * blend;
+                            let r = egui::Rect::from_center_size(
+                                cover_rect.center(),
+                                cover_rect.size() * s,
+                            );
+                            widgets::paint_cover_alpha(ui.painter(), r, tex, 8.0, 1.0 - blend);
+                        }
+                        if let Some(tex) = &to_tex {
+                            let s = 1.06 - 0.06 * blend;
+                            let r = egui::Rect::from_center_size(
+                                cover_rect.center(),
+                                cover_rect.size() * s,
+                            );
+                            widgets::paint_cover_alpha(ui.painter(), r, tex, 8.0, blend);
+                        } else if from_tex.is_none() {
+                            ui.painter().rect_filled(
+                                cover_rect,
+                                egui::CornerRadius::from(8.0),
+                                c::PANEL2,
+                            );
+                            icons::music_note(ui.painter(), cover_rect, c::DIM);
+                        }
+                    } else if let Some(tex) = &bar_cover {
                         crate::widgets::paint_cover(ui.painter(), cover_rect, tex, 8.0);
                     } else {
                         ui.painter().rect_filled(
@@ -2445,10 +2489,40 @@ impl SonoraApp {
                         icons::music_note(ui.painter(), cover_rect, c::DIM);
                     }
 
-                    let (title, artist, album) = self.now_meta();
+                    // Smooth opacity & vertical micro-slide across the midpoint downbeat (0.42..0.58).
+                    let (title, artist, album, meta_alpha, meta_slide_y) =
+                        if self.player.mix_vis.active {
+                            let p = self.player.mix_vis.progress;
+                            if p < 0.50 {
+                                let fade = 1.0 - widgets::smoothstep(0.40, 0.50, p);
+                                let slide = -4.0 * (1.0 - fade);
+                                (
+                                    self.player.mix_vis.from_title.clone(),
+                                    self.player.mix_vis.from_artist.clone(),
+                                    self.player.mix_vis.from_album.clone(),
+                                    fade,
+                                    slide,
+                                )
+                            } else {
+                                let fade = widgets::smoothstep(0.50, 0.62, p);
+                                let slide = 4.0 * (1.0 - fade);
+                                (
+                                    self.player.mix_vis.to_title.clone(),
+                                    self.player.mix_vis.to_artist.clone(),
+                                    self.player.mix_vis.to_album.clone(),
+                                    fade,
+                                    slide,
+                                )
+                            }
+                        } else {
+                            let (t, a, al) = self.now_meta();
+                            (t, a, al, 1.0, 0.0)
+                        };
                     let title = (!title.is_empty()).then_some(title);
                     let artist = (!artist.trim().is_empty()).then_some(artist);
                     let album = (!album.trim().is_empty()).then_some(album);
+                    let text_col = c::TEXT.gamma_multiply(meta_alpha);
+                    let dim_col = c::DIM.gamma_multiply(meta_alpha);
                     let meta_w = (left_w - cover - ui.spacing().item_spacing.x).max(0.0);
                     if meta_w > 40.0 {
                         ui.allocate_ui_with_layout(
@@ -2456,12 +2530,12 @@ impl SonoraApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| match title {
                                 Some(t) => {
-                                    ui.add_space(4.0);
+                                    ui.add_space((4.0 + meta_slide_y).max(0.0));
                                     Self::marquee_line(
                                         ui,
                                         &t,
                                         fonts::strong_font(14.0),
-                                        c::TEXT,
+                                        text_col,
                                         meta_w,
                                         None,
                                     );
@@ -2470,7 +2544,7 @@ impl SonoraApp {
                                             ui,
                                             a,
                                             fonts::body_font(12.0),
-                                            c::DIM,
+                                            dim_col,
                                             meta_w,
                                             Some("Open artist"),
                                         ) {
@@ -2483,7 +2557,7 @@ impl SonoraApp {
                                             ui,
                                             album_name,
                                             fonts::body_font(11.0),
-                                            c::DIM,
+                                            dim_col,
                                             meta_w,
                                             Some("Open album"),
                                         ) {
@@ -2526,48 +2600,79 @@ impl SonoraApp {
                         _ => self.player.restored.unwrap_or((0, 0)),
                     };
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(widgets::fmt_time(pos_ms))
-                                .size(12.0)
-                                .color(c::DIM)
-                                .monospace(),
-                        );
-                        let time_w = 42.0;
-                        let seek_w =
-                            (seek_rect.width() - time_w * 2.0 - ui.spacing().item_spacing.x * 2.0)
-                                .max(24.0);
-                        if !self.player.seeking {
-                            self.seek = if dur_ms > 0 {
-                                (pos_ms as f32 / dur_ms as f32 * 1000.0).clamp(0.0, 1000.0)
-                            } else {
-                                0.0
-                            };
-                        }
-                        ui.scope(|ui| {
-                            ui.spacing_mut().slider_width = seek_w;
-                            let resp = ui.add_enabled(
-                                dur_ms > 0,
-                                egui::Slider::new(&mut self.seek, 0.0..=1000.0).show_value(false),
+                        if self.player.mix_vis.active {
+                            ui.label(
+                                RichText::new("Mixing")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(c::ACCENT2),
                             );
-                            // Named for screen readers / `get_by_label` (a bare
-                            // slider is an input with no accessible name).
-                            let resp = resp.on_hover_text("Seek");
-                            if resp.drag_started() {
-                                self.player.seeking = true;
+                            let time_w = 46.0;
+                            let seek_w = (seek_rect.width()
+                                - time_w * 2.0
+                                - ui.spacing().item_spacing.x * 2.0)
+                                .max(24.0);
+                            let (bar_rect, _) =
+                                ui.allocate_exact_size(vec2(seek_w, 16.0), Sense::hover());
+                            let t = ui.input(|i| i.time);
+                            widgets::paint_mixing_bar(
+                                ui.painter(),
+                                bar_rect,
+                                self.player.mix_vis.progress,
+                                t,
+                            );
+                            ui.label(
+                                RichText::new(widgets::fmt_time(dur_ms))
+                                    .size(12.0)
+                                    .color(c::DIM)
+                                    .monospace(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(widgets::fmt_time(pos_ms))
+                                    .size(12.0)
+                                    .color(c::DIM)
+                                    .monospace(),
+                            );
+                            let time_w = 42.0;
+                            let seek_w = (seek_rect.width()
+                                - time_w * 2.0
+                                - ui.spacing().item_spacing.x * 2.0)
+                                .max(24.0);
+                            if !self.player.seeking {
+                                self.seek = if dur_ms > 0 {
+                                    (pos_ms as f32 / dur_ms as f32 * 1000.0).clamp(0.0, 1000.0)
+                                } else {
+                                    0.0
+                                };
                             }
-                            if resp.drag_stopped() && self.player.seeking {
-                                self.player.seeking = false;
-                                let ms = (self.seek / 1000.0 * dur_ms as f32) as u64;
-                                let ctx = ui.ctx().clone();
-                                self.on_seek(&ctx, ms);
-                            }
-                        });
-                        ui.label(
-                            RichText::new(widgets::fmt_time(dur_ms))
-                                .size(12.0)
-                                .color(c::DIM)
-                                .monospace(),
-                        );
+                            ui.scope(|ui| {
+                                ui.spacing_mut().slider_width = seek_w;
+                                let resp = ui.add_enabled(
+                                    dur_ms > 0,
+                                    egui::Slider::new(&mut self.seek, 0.0..=1000.0)
+                                        .show_value(false),
+                                );
+                                // Named for screen readers / `get_by_label` (a bare
+                                // slider is an input with no accessible name).
+                                let resp = resp.on_hover_text("Seek");
+                                if resp.drag_started() {
+                                    self.player.seeking = true;
+                                }
+                                if resp.drag_stopped() && self.player.seeking {
+                                    self.player.seeking = false;
+                                    let ms = (self.seek / 1000.0 * dur_ms as f32) as u64;
+                                    let ctx = ui.ctx().clone();
+                                    self.on_seek(&ctx, ms);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(widgets::fmt_time(dur_ms))
+                                    .size(12.0)
+                                    .color(c::DIM)
+                                    .monospace(),
+                            );
+                        }
                     });
                 }
 
@@ -2814,6 +2919,77 @@ impl SonoraApp {
         if mresp.clicked() {
             self.cycle_mode();
         }
+        self.draw_transition_button(ui);
+    }
+
+    /// Compact player-bar button + popup for quick transition mode & duration switching.
+    fn draw_transition_button(&mut self, ui: &mut egui::Ui) {
+        let active = self.settings.transition.mode != shell::TransitionMode::Off;
+        let tip = if active {
+            if self.settings.transition.mode.uses_duration() {
+                format!(
+                    "Transitions: {} ({}s)",
+                    self.settings.transition.mode.label(),
+                    self.settings.transition.clamped_duration_ms() / 1000
+                )
+            } else {
+                format!("Transitions: {}", self.settings.transition.mode.label())
+            }
+        } else {
+            "Transitions: off".to_string()
+        };
+        let (trect, tresp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+        if tresp.hovered() {
+            ui.painter()
+                .rect_filled(trect, egui::CornerRadius::from(17.0), c::PANEL2);
+        }
+        let color = if active { c::ACCENT2 } else { c::TEXT };
+        icons::transitions(ui.painter(), trect, color);
+        let tresp = tresp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        let popup_id = ui.make_persistent_id("player_bar_transitions_popup");
+        if tresp.clicked() {
+            egui::Popup::toggle_id(ui.ctx(), popup_id);
+        }
+        egui::Popup::from_response(&tresp)
+            .id(popup_id)
+            .open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(210.0);
+                ui.label(RichText::new("Track Transitions").size(13.0).strong().color(c::TEXT));
+                ui.add_space(4.0);
+                for &mode in shell::TransitionMode::ALL {
+                    let selected = self.settings.transition.mode == mode;
+                    if ui
+                        .selectable_label(selected, mode.label())
+                        .on_hover_text(mode.description())
+                        .clicked()
+                    {
+                        self.settings.transition.mode = mode;
+                    }
+                }
+                if self.settings.transition.mode.uses_duration() {
+                    ui.separator();
+                    let mut secs = (self.settings.transition.clamped_duration_ms() as f32) / 1000.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Duration").size(12.0).color(c::DIM));
+                        ui.spacing_mut().slider_width = 110.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut secs, 1.0..=20.0)
+                                    .step_by(0.5)
+                                    .suffix("s")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.settings.transition.duration_ms = (secs * 1000.0).round() as u32;
+                        }
+                    });
+                }
+            });
     }
 
     /// Open/close the fullscreen overlay. The overlay always covers the
@@ -2823,6 +2999,18 @@ impl SonoraApp {
         self.fullscreen = !self.fullscreen;
         if self.fullscreen {
             self.lyrics.arm_scroll();
+            // Shed off-screen Browse/Playlists/Queue covers right away so
+            // fullscreen starts with only the active track's art resident.
+            self.covers.begin_frame();
+            if let Some(a) = self.current_art() {
+                self.covers.pin(&a, crate::artwork::DYN_PIXEL_SIZE);
+            }
+            self.covers.trim_to_pinned();
+            shell::trim_allocator();
+        } else {
+            self.fs.release_textures();
+            self.covers.trim_to_pinned();
+            shell::trim_allocator();
         }
         self.sync_native_fullscreen(ctx);
         ctx.request_repaint();
@@ -2924,6 +3112,7 @@ impl SonoraApp {
             Command::Minimize => {
                 self.window_hidden = true;
                 self.motion.release_all();
+                self.fs.release_textures();
                 self.covers.trim_to_pinned();
                 crate::lyric_text::clear_cache();
                 shell::trim_allocator();
@@ -3011,6 +3200,9 @@ impl SonoraApp {
             return;
         }
         self.fullscreen = false;
+        self.fs.release_textures();
+        self.covers.trim_to_pinned();
+        shell::trim_allocator();
         self.sync_native_fullscreen(ctx);
         ctx.request_repaint();
     }

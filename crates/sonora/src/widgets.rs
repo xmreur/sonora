@@ -555,6 +555,23 @@ pub fn round_card(ui: &mut Ui, diameter: f32, card: &Card) -> egui::Response {
 /// clipped to a rounded rect. Stretching a portrait frame into a square
 /// is what made stills and motion covers look wrong.
 pub fn paint_cover(painter: &Painter, rect: Rect, tex: &TextureHandle, radius: f32) {
+    paint_cover_alpha(painter, rect, tex, radius, 1.0);
+}
+
+/// Paint a rounded cover texture with `alpha` opacity (`0.0..=1.0`) for smooth
+/// AutoMix cover cross-dissolves without allocating intermediate textures.
+pub fn paint_cover_alpha(
+    painter: &Painter,
+    rect: Rect,
+    tex: &TextureHandle,
+    radius: f32,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.004 {
+        return;
+    }
+    let tint = Color32::WHITE.gamma_multiply(alpha);
     let [tw, th] = tex.size();
     if tw == 0 || th == 0 || rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
@@ -587,7 +604,7 @@ pub fn paint_cover(painter: &Painter, rect: Rect, tex: &TextureHandle, radius: f
             mesh.vertices.push(Vertex {
                 pos: p,
                 uv: uv_at(p),
-                color: Color32::WHITE,
+                color: tint,
             });
         }
         mesh.add_triangle(0, 1, 2);
@@ -615,7 +632,7 @@ pub fn paint_cover(painter: &Painter, rect: Rect, tex: &TextureHandle, radius: f
     mesh.vertices.push(Vertex {
         pos: center,
         uv: uv_at(center),
-        color: Color32::WHITE,
+        color: tint,
     });
     for (i, c) in centers.iter().enumerate() {
         let (a0, sweep) = arcs[i];
@@ -625,7 +642,7 @@ pub fn paint_cover(painter: &Painter, rect: Rect, tex: &TextureHandle, radius: f
             mesh.vertices.push(Vertex {
                 pos: p,
                 uv: uv_at(p),
-                color: Color32::WHITE,
+                color: tint,
             });
         }
     }
@@ -634,6 +651,37 @@ pub fn paint_cover(painter: &Painter, rect: Rect, tex: &TextureHandle, radius: f
         mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % n));
     }
     painter.add(mesh);
+}
+
+/// Smoothstep easing in `0.0..=1.0`.
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Apple Music AutoMix-style glowing "Mixing" progress bar with an animated
+/// traveling shimmer highlight.
+pub fn paint_mixing_bar(painter: &Painter, rect: Rect, progress: f32, time_s: f64) {
+    let p = progress.clamp(0.0, 1.0);
+    let track_h = 5.0;
+    let cy = rect.center().y;
+    let bar = Rect::from_min_max(
+        pos2(rect.left(), cy - track_h * 0.5),
+        pos2(rect.right(), cy + track_h * 0.5),
+    );
+    let r = CornerRadius::from(track_h * 0.5);
+    painter.rect_filled(bar, r, Color32::from_white_alpha(28));
+
+    let fill_w = (bar.width() * p).max(track_h);
+    let fill = Rect::from_min_size(bar.left_top(), egui::vec2(fill_w.min(bar.width()), track_h));
+    let pulse = (((time_s * 3.6).sin() * 0.12) + 0.88) as f32;
+    painter.rect_filled(fill, r, c::ACCENT2.gamma_multiply(pulse));
+
+    let wave = ((time_s * 0.95) % 1.0) as f32;
+    let bead_w = (bar.width() * 0.22).clamp(24.0, 72.0);
+    let bead_x = bar.left() + (bar.width() - bead_w) * wave;
+    let bead = Rect::from_min_size(pos2(bead_x, bar.top()), egui::vec2(bead_w, track_h));
+    painter.rect_filled(bead, r, Color32::from_white_alpha(95));
 }
 
 pub fn cards_layout(ui: &Ui, min_card: f32) -> (usize, f32) {

@@ -706,6 +706,28 @@ impl LyricsUi {
         self.last_playing = None;
     }
 
+    /// End timestamp (in ms) of the last timed lyric line for `track_id`, if
+    /// synced lyrics are loaded. Used by SmartMix to start transitioning on the
+    /// downbeat right after the final lyric finishes.
+    pub fn last_lyric_end_ms(&self, track_id: &str) -> Option<u64> {
+        let lyrics = if self.engine.track_id.as_deref() == Some(track_id) {
+            Some(&self.engine.lyrics)
+        } else {
+            self.cache.get(track_id)
+        }?;
+        let last = lyrics
+            .lines
+            .iter()
+            .rev()
+            .find(|l| !l.text.trim().is_empty())?;
+        let word_end = last.words.last().and_then(|w| w.end_ms).filter(|&e| e > last.ms);
+        Some(
+            last.end_ms
+                .or(word_end)
+                .unwrap_or_else(|| last.ms.saturating_add(3_000)),
+        )
+    }
+
     /// Track-menu "Lyrics": show this track's lyrics, fetching if the
     /// cache has nothing (old `openLyrics` — an already-held payload
     /// renders instantly).
