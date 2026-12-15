@@ -305,10 +305,8 @@ fn card_grid_culled(
         ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
         for row_start in (0..count).step_by(cols) {
             let row_end = (row_start + cols).min(count);
-            let row_rect = Rect::from_min_size(
-                ui.cursor().min,
-                vec2(ui.available_width().max(1.0), card_h),
-            );
+            let row_rect =
+                Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), card_h));
             if !visible.intersects(row_rect) {
                 ui.allocate_exact_size(vec2(ui.available_width().max(1.0), card_h), Sense::hover());
                 continue;
@@ -1881,13 +1879,17 @@ impl SonoraApp {
                                 continue;
                             }
                             ui.horizontal(|ui| {
-                                for i in row_start..row_end {
-                                    let card = self.playlist_card_with_cover(ui, &shown[i], 300);
+                                for (i, p) in shown
+                                    .iter()
+                                    .enumerate()
+                                    .skip(row_start)
+                                    .take(row_end - row_start)
+                                {
+                                    let card = self.playlist_card_with_cover(ui, p, 300);
                                     let resp = widgets::card(ui, width, &card);
                                     if resp.clicked() {
                                         clicked = Some(i);
                                     }
-                                    let p = &shown[i];
                                     let editable =
                                         p.id.starts_with("p.") && p.can_edit != Some(false);
                                     resp.context_menu(|ui| {
@@ -5256,7 +5258,11 @@ impl SonoraApp {
                 settings_columns(
                     ui,
                     |ui| {
-                        ui.label(RichText::new("Transition duration").size(14.0).color(c::TEXT));
+                        ui.label(
+                            RichText::new("Transition duration")
+                                .size(14.0)
+                                .color(c::TEXT),
+                        );
                         dim_note(ui, "Length of the overlap or fade between songs (1–20 s).");
                     },
                     |ui| {

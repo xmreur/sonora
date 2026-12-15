@@ -61,7 +61,7 @@ pub fn process_rss_mb() -> Option<usize> {
 
 /// True when process RSS is comfortably under [`RSS_GUARD_MB`].
 pub fn rss_under_budget() -> bool {
-    process_rss_mb().map_or(true, |mb| mb < RSS_GUARD_MB)
+    process_rss_mb().is_none_or(|mb| mb < RSS_GUARD_MB)
 }
 
 /// Available track-to-track transition modes.
@@ -349,7 +349,8 @@ impl TransitionPlan {
                     .map(|(p, m)| scan_head_frame(p, m.rate, m.channels, m.frames, 4_000, 0.002))
                     .unwrap_or(0);
                 let actual_dur = dur.min((out_tail_ms / 2) as u32).max(500);
-                let gain_match = compute_boundary_gain_match(outgoing, incoming, out_tail_ms, in_head_frame);
+                let gain_match =
+                    compute_boundary_gain_match(outgoing, incoming, out_tail_ms, in_head_frame);
                 Self {
                     effective_mode: TransitionMode::Crossfade,
                     trigger_at_ms: out_tail_ms.saturating_sub(u64::from(actual_dur)),
@@ -414,7 +415,8 @@ impl TransitionPlan {
                     .map(|(p, m)| scan_head_frame(p, m.rate, m.channels, m.frames, 4_000, 0.002))
                     .unwrap_or(0);
                 let actual_dur = dur.min((out_tail_ms / 2) as u32).max(500);
-                let gain_match = compute_boundary_gain_match(outgoing, incoming, out_tail_ms, in_head_frame);
+                let gain_match =
+                    compute_boundary_gain_match(outgoing, incoming, out_tail_ms, in_head_frame);
                 Self {
                     effective_mode: TransitionMode::FilterSweep,
                     trigger_at_ms: out_tail_ms.saturating_sub(u64::from(actual_dur)),
@@ -436,13 +438,9 @@ impl TransitionPlan {
                     drum_end_ms: 0,
                 }
             }
-            TransitionMode::SmartMix => build_smart_mix_plan(
-                config,
-                outgoing,
-                incoming,
-                out_dur_ms,
-                last_lyric_end_ms,
-            ),
+            TransitionMode::SmartMix => {
+                build_smart_mix_plan(config, outgoing, incoming, out_dur_ms, last_lyric_end_ms)
+            }
         }
     }
 
@@ -471,7 +469,9 @@ impl TransitionPlan {
 
     /// Total time in milliseconds until the outgoing deck has completely faded out.
     pub fn outgoing_total_ms(self) -> u64 {
-        u64::from(self.out_ms).saturating_add(u64::from(self.out_echo_ms)).saturating_add(150)
+        u64::from(self.out_ms)
+            .saturating_add(u64::from(self.out_echo_ms))
+            .saturating_add(150)
     }
 
     /// Total visual mix duration in milliseconds (spans from `trigger_at_ms` until
@@ -526,6 +526,7 @@ pub struct PhraseAnalysis {
 
 /// Stream a 100 Hz onset flux + 12-bin chroma pass over `[start_frame, end_frame)`.
 /// Uses only a tiny ~18 KB chunk read buffer.
+#[allow(clippy::too_many_arguments)]
 fn scan_flux_and_chroma(
     file: &mut std::fs::File,
     meta: &PcmMeta,
@@ -768,13 +769,17 @@ pub fn analyze_global_bpm_key(path: &Path, meta: &PcmMeta) -> Option<GlobalTrack
     let inv_p = 1.0 / valid_probes as f32;
     let mut best_lag = 50usize;
     let mut best_score = 0.0f32;
-    for lag in MIN_LAG..=MAX_LAG {
+    for (lag, score) in lag_scores
+        .iter_mut()
+        .enumerate()
+        .skip(MIN_LAG)
+        .take(MAX_LAG - MIN_LAG + 1)
+    {
         let bpm = 6000.0 / lag as f32;
         let prior = 1.0 - ((bpm - 120.0) / 150.0).powi(2) * 0.16;
-        let s = lag_scores[lag] * inv_p * prior;
-        lag_scores[lag] = s;
-        if s > best_score {
-            best_score = s;
+        *score *= inv_p * prior;
+        if *score > best_score {
+            best_score = *score;
             best_lag = lag;
         }
     }
@@ -817,7 +822,10 @@ pub fn analyze_phrase_window(
     let global = analyze_global_bpm_key(path, meta)?;
     let mut file = std::fs::File::open(path).ok()?;
     let rate = meta.rate.max(1) as u64;
-    let win_frames = (rate * 45).min(meta.frames / 2).max(rate * 8).min(meta.frames);
+    let win_frames = (rate * 45)
+        .min(meta.frames / 2)
+        .max(rate * 8)
+        .min(meta.frames);
     let (start_frame, end_frame) = if is_outro {
         (meta.frames.saturating_sub(win_frames), meta.frames)
     } else {
@@ -921,8 +929,8 @@ pub fn analyze_phrase_window(
 
     let mut bar_phase_score = [0.0f32; 4];
     for (bi, &hop) in beats.iter().enumerate() {
-        let bass_at = bass.get(hop).copied().unwrap_or(0.0)
-            + bass.get(hop + 1).copied().unwrap_or(0.0);
+        let bass_at =
+            bass.get(hop).copied().unwrap_or(0.0) + bass.get(hop + 1).copied().unwrap_or(0.0);
         let flux_at = centered[hop];
         bar_phase_score[bi % 4] += bass_at * 1.6 + flux_at;
     }
@@ -945,10 +953,7 @@ pub fn analyze_phrase_window(
         let bar_rms = rms[h0..h1].iter().sum::<f32>() / len;
         let bar_bass = bass[h0..h1].iter().sum::<f32>() / len;
         let bar_flux = centered[h0..h1].iter().sum::<f32>() / len;
-        let bar_peak_flux = centered[h0..h1]
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max);
+        let bar_peak_flux = centered[h0..h1].iter().copied().fold(0.0f32, f32::max);
         // Drum score: combines average percussive onset flux, transient peak punch,
         // and sub-bass energy so spoken talking + soft bg music scores very low!
         let bar_drum = bar_flux * 2.5 + bar_peak_flux * 0.45 + bar_bass * 1.4;
@@ -956,8 +961,7 @@ pub fn analyze_phrase_window(
 
         let nom_ms = start_ms + (h0 as u64) * 10;
         let nom_frame = nom_ms.saturating_mul(rate) / 1000;
-        let refined = refine_onset_frame(path, meta, nom_frame)
-            .saturating_sub(rate * 6 / 1000);
+        let refined = refine_onset_frame(path, meta, nom_frame).saturating_sub(rate * 6 / 1000);
         let refined_ms = refined.saturating_mul(1000) / rate;
         let exact_len = ((beats[bi + 4] - beats[bi]) as u64 * 10 * rate / 1000)
             .clamp(bar_len_frames * 9 / 10, bar_len_frames * 11 / 10);
@@ -1170,11 +1174,7 @@ fn build_smart_mix_plan(
 
         // --- Measure Track A outro & Track B intro space FIRST so we can scale
         //     the blend up to 4–8 bars (up to 16 s!) whenever both tracks have room ---
-        let out_max_rms = out_p
-            .bars
-            .iter()
-            .map(|b| b.rms)
-            .fold(0.01f32, f32::max);
+        let out_max_rms = out_p.bars.iter().map(|b| b.rms).fold(0.01f32, f32::max);
         let earliest_bar_idx = out_p
             .bars
             .iter()
@@ -1211,11 +1211,7 @@ fn build_smart_mix_plan(
             0
         };
 
-        let in_max_rms = in_p
-            .bars
-            .iter()
-            .map(|b| b.rms)
-            .fold(0.01f32, f32::max);
+        let in_max_rms = in_p.bars.iter().map(|b| b.rms).fold(0.01f32, f32::max);
         let entry_idx = in_p
             .bars
             .iter()
@@ -1322,7 +1318,8 @@ fn build_smart_mix_plan(
                         target: LoopTarget::Incoming,
                         start_frame: bar.start_frame,
                         len_frames: bar.len_frames,
-                        repeats: (target_bars.saturating_sub(in_clean_intro_bars) as u8).clamp(1, 5),
+                        repeats: (target_bars.saturating_sub(in_clean_intro_bars) as u8)
+                            .clamp(1, 5),
                     };
                 }
             }
@@ -1414,10 +1411,14 @@ fn build_smart_mix_plan(
             .min(anchor_end_ms / 3) as u32;
         let wash_ms = base_wash_ms.min(max_room_ms.max(2_500)).max(2_000);
         let ideal_trigger = if has_drum_drop_outro {
-            drum_end_ms.saturating_sub(u64::from(wash_ms)).max(earliest_exit_ms)
+            drum_end_ms
+                .saturating_sub(u64::from(wash_ms))
+                .max(earliest_exit_ms)
         } else {
             last_lyric_end_ms
-                .filter(|&ms| ms >= earliest_exit_ms && ms.saturating_add(u64::from(wash_ms)) <= anchor_end_ms)
+                .filter(|&ms| {
+                    ms >= earliest_exit_ms && ms.saturating_add(u64::from(wash_ms)) <= anchor_end_ms
+                })
                 .unwrap_or_else(|| anchor_end_ms.saturating_sub(u64::from(wash_ms)))
                 .max(earliest_exit_ms)
         };
@@ -1620,12 +1621,12 @@ impl LoopBuffer {
 /// `None` the moment the tempo glide finishes.
 struct WsolaStretcher {
     channels: usize,
-    win_frames: usize,   // ~40 ms Hann grain
-    hop_out: usize,      // 50% overlap synthesis hop (~20 ms)
-    search_rad: usize,   // ±5 ms similarity search radius
-    in_buf: Vec<f32>,    // interleaved input sliding window
+    win_frames: usize, // ~40 ms Hann grain
+    hop_out: usize,    // 50% overlap synthesis hop (~20 ms)
+    search_rad: usize, // ±5 ms similarity search radius
+    in_buf: Vec<f32>,  // interleaved input sliding window
     in_frames: usize,
-    out_ola: Vec<f32>,   // 2 * hop_out overlap-add buffer
+    out_ola: Vec<f32>, // 2 * hop_out overlap-add buffer
     out_read_frame: usize,
     out_valid_frames: usize,
     out_ch: usize,
@@ -1761,10 +1762,8 @@ impl WsolaStretcher {
     where
         F: FnMut() -> Option<f32>,
     {
-        if self.out_read_frame >= self.out_valid_frames {
-            if !self.synthesize_hop(cur_rate, pull) {
-                return None;
-            }
+        if self.out_read_frame >= self.out_valid_frames && !self.synthesize_hop(cur_rate, pull) {
+            return None;
         }
         let sample = self.out_ola[self.out_read_frame * self.channels + self.out_ch];
         self.out_ch += 1;
@@ -1940,8 +1939,8 @@ impl EchoOut {
     fn new(rate: u32, channels: u16, delay_ms: u32) -> Self {
         let delay_ms = delay_ms.clamp(120, 300);
         let ch = channels.max(1);
-        let samples = ((u64::from(delay_ms) * u64::from(rate) / 1000)
-            .saturating_mul(u64::from(ch)) as usize)
+        let samples = ((u64::from(delay_ms) * u64::from(rate) / 1000).saturating_mul(u64::from(ch))
+            as usize)
             .max(64);
         Self {
             ring: vec![0.0; samples],
@@ -2032,7 +2031,9 @@ pub fn dj_3band_in_gains(t: f32) -> (f32, f32, f32) {
 #[inline]
 pub fn dj_3band_out_gains(t: f32) -> (f32, f32, f32) {
     let t = t.clamp(0.0, 1.0);
-    let lo = (((t - 0.44) / 0.12).clamp(0.0, 1.0) * FRAC_PI_2).cos().max(0.0);
+    let lo = (((t - 0.44) / 0.12).clamp(0.0, 1.0) * FRAC_PI_2)
+        .cos()
+        .max(0.0);
     let mid = fade_out_gain(EnvelopeKind::Cosine, ((t - 0.22) / 0.53).clamp(0.0, 1.0));
     let hi = fade_out_gain(EnvelopeKind::Cosine, ((t - 0.45) / 0.55).clamp(0.0, 1.0));
     (lo, mid, hi)
@@ -2205,7 +2206,9 @@ where
         // If WSOLA is active: HOLD locked at `start_rate` across `rate_hold_samples`
         // (the entire overlap!), then smoothly glide back to 1.0× over `rate_glide_samples`.
         if let Some(mut wsola) = self.wsola.take() {
-            let total_wsola = self.rate_hold_samples.saturating_add(self.rate_glide_samples);
+            let total_wsola = self
+                .rate_hold_samples
+                .saturating_add(self.rate_glide_samples);
             if self.rate_sample_pos < total_wsola {
                 let cur_rate = if self.rate_sample_pos < self.rate_hold_samples {
                     f64::from(self.start_rate)
@@ -2341,7 +2344,8 @@ where
             if *pos >= total {
                 if let Some(ref echo) = self.out_echo {
                     // Let echo tail decay cleanly for ~1.5× delay length, then drop!
-                    self.echo_tail_left = (echo.ring.len() as u64 * 3 / 2).min(u64::from(self.rate) * u64::from(self.channels));
+                    self.echo_tail_left = (echo.ring.len() as u64 * 3 / 2)
+                        .min(u64::from(self.rate) * u64::from(self.channels));
                     return self.next();
                 }
                 self.out_loop = None;
@@ -2405,7 +2409,9 @@ where
         self.delay_samples_left = 0;
         self.in_pos = self.in_total_samples;
         self.in_gain_pos = self.in_gain_total_samples;
-        self.rate_sample_pos = self.rate_hold_samples.saturating_add(self.rate_glide_samples);
+        self.rate_sample_pos = self
+            .rate_hold_samples
+            .saturating_add(self.rate_glide_samples);
         self.wsola = None;
         self.wsola_tail.clear();
         self.in_loop = None;
@@ -2622,13 +2628,16 @@ impl<S> MixHandle<S> {
     }
 }
 
+/// Incoming mix: source, fade, frames of delay left, frames mixed, mix length.
+type IncomingMix<S> = (TransitionSource<S>, Arc<FadeControl>, u64, u64, u64);
+
 /// Single `rodio::Source` executing sample-exact transitions with live
 /// `mix_progress` telemetry, optional 1–2 bar beat looping, WSOLA tempo glide,
 /// 3-band DJ EQ, and immediate memory release of outgoing buffers upon completion.
 pub struct MixSource<S> {
     active: TransitionSource<S>,
     active_fade: Arc<FadeControl>,
-    incoming: Option<(TransitionSource<S>, Arc<FadeControl>, u64, u64, u64)>, // (src, fade, delay_frames_left, mix_frames_done, mix_total_frames)
+    incoming: Option<IncomingMix<S>>,
     handle: Arc<MixHandle<S>>,
     channels: u16,
     ch_cursor: usize,
@@ -2716,13 +2725,8 @@ where
         let ch_count = usize::from(self.channels.max(1));
         let end_of_frame = self.ch_cursor + 1 >= ch_count;
 
-        let out = if let Some((
-            ref mut inc,
-            _,
-            ref mut delay_left,
-            ref mut mix_done,
-            mix_total,
-        )) = self.incoming
+        let out = if let Some((ref mut inc, _, ref mut delay_left, ref mut mix_done, mix_total)) =
+            self.incoming
         {
             let a = self.active.next();
             let b = inc.next();
@@ -2901,7 +2905,11 @@ mod tests {
                 let phase = i % beat_frames;
                 if phase < (rate as usize / 18) {
                     let kt = phase as f32 / rate as f32;
-                    let accent = if beat_idx % 4 == 0 { 0.85 } else { 0.55 };
+                    let accent = if beat_idx.is_multiple_of(4) {
+                        0.85
+                    } else {
+                        0.55
+                    };
                     accent * (-kt * 45.0).exp() * (2.0 * PI * 72.0 * kt).sin()
                 } else {
                     0.0
@@ -2937,12 +2945,18 @@ mod tests {
         let (out_lo0, _, _) = dj_3band_out_gains(0.2);
         assert_eq!(in_lo0, 0.0, "incoming bass stays muted early");
         assert!(in_hi0 > 0.25, "incoming highs enter first");
-        assert_eq!(in_mid0, 0.0, "incoming mids tucked early to prevent vocal clash");
+        assert_eq!(
+            in_mid0, 0.0,
+            "incoming mids tucked early to prevent vocal clash"
+        );
         assert!((out_lo0 - 1.0).abs() < 1e-5, "outgoing bass holds early");
 
         let (in_lo1, _, _) = dj_3band_in_gains(0.65);
         let (out_lo1, _, _) = dj_3band_out_gains(0.65);
-        assert!((in_lo1 - 1.0).abs() < 1e-5, "incoming bass full after downbeat swap");
+        assert!(
+            (in_lo1 - 1.0).abs() < 1e-5,
+            "incoming bass full after downbeat swap"
+        );
         assert_eq!(out_lo1, 0.0, "outgoing bass cut after downbeat swap");
     }
 
@@ -2983,10 +2997,7 @@ mod tests {
         );
         // Estimate pitch from zero-crossing rate in the steady middle half.
         let mid = &out[out.len() / 4..out.len() * 3 / 4];
-        let zc = mid
-            .windows(2)
-            .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
-            .count();
+        let zc = mid.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
         let est_hz = zc as f32 * rate as f32 / mid.len() as f32;
         assert!(
             (est_hz - 440.0).abs() < 12.0,
@@ -3274,7 +3285,10 @@ mod tests {
         };
         let out: Vec<f32> =
             TransitionSource::incoming(src, plan, FadeControl::new(), None).collect();
-        assert!(out.len() > 25_000, "must play full track cleanly after WSOLA exits");
+        assert!(
+            out.len() > 25_000,
+            "must play full track cleanly after WSOLA exits"
+        );
         let around_exit = &out[7_500..9_500];
         let max_jump = around_exit
             .windows(2)

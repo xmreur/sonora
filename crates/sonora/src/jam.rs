@@ -720,6 +720,12 @@ impl SonoraApp {
         let was_busy = self.jam.guest_seek.busy();
         self.jam.guest_seek.poll();
         if was_busy && !self.jam.guest_seek.busy() {
+            if self.jam.guest_seek.error.take().is_some() {
+                self.player.clock.abort_seek();
+            } else {
+                self.jam.guest_seek.value.take();
+                self.player.clock.confirm_seek();
+            }
             // The seek may have waited on decode. Re-measure against the
             // host's position now, not the one we aimed at when it started.
             self.jam.pending_sync = true;

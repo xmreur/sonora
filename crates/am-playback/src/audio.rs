@@ -426,6 +426,15 @@ impl PrefixDecoder {
         })
     }
 
+    /// Like [`Self::new`], but the first `skip` audio packets are treated as
+    /// already decoded. A seek uses this to start decoding at the target
+    /// sample without decrypting/decoding everything before it.
+    pub fn new_at(prefix: &[u8], skip: usize) -> Result<Self> {
+        let mut decoder = Self::new(prefix)?;
+        decoder.fed = skip;
+        Ok(decoder)
+    }
+
     pub fn rate(&self) -> u32 {
         self.rate
     }
@@ -1302,8 +1311,7 @@ impl EngineState {
             let hs = mix.state();
             let mp = mix.mix_progress();
             let should_promote = hs == crate::transition::HANDOFF_COMPLETED
-                || (hs == crate::transition::HANDOFF_OVERLAPPING
-                    && mp.is_some_and(|p| p >= 0.50));
+                || (hs == crate::transition::HANDOFF_OVERLAPPING && mp.is_some_and(|p| p >= 0.50));
             if should_promote {
                 if let Some(next) = self.staged_next.take() {
                     self.current = Some(Current::File {
@@ -1473,9 +1481,7 @@ impl NativeEngine {
         let meta = crate::pcm_cache::probe(&track_id)
             .ok_or_else(|| PlaybackError::Audio("pcm miss".into()))?;
         let path = crate::pcm_cache::final_path(&track_id);
-        let start_frame = plan
-            .incoming_start_frame
-            .min(meta.frames.saturating_sub(1));
+        let start_frame = plan.incoming_start_frame.min(meta.frames.saturating_sub(1));
         let start_ms = start_frame.saturating_mul(1000) / u64::from(meta.rate.max(1));
         let src = FilePcm::open_staged(&path, meta.rate, meta.channels, start_frame, meta.frames)?;
         let in_loop = if plan.loop_spec.target == crate::transition::LoopTarget::Incoming {
@@ -1551,9 +1557,7 @@ impl NativeEngine {
         let meta = crate::pcm_cache::probe(&track_id)
             .ok_or_else(|| PlaybackError::Audio("pcm miss".into()))?;
         let path = crate::pcm_cache::final_path(&track_id);
-        let start_frame = plan
-            .incoming_start_frame
-            .min(meta.frames.saturating_sub(1));
+        let start_frame = plan.incoming_start_frame.min(meta.frames.saturating_sub(1));
         let start_ms = start_frame.saturating_mul(1000) / u64::from(meta.rate.max(1));
         // Pre-open and prime the first chunk OUTSIDE the engine lock (low read-ahead).
         let src = FilePcm::open_staged(&path, meta.rate, meta.channels, start_frame, meta.frames)?;
@@ -1570,12 +1574,8 @@ impl NativeEngine {
             None
         };
         let next_fade = crate::transition::FadeControl::new();
-        let incoming_src = crate::transition::TransitionSource::incoming(
-            src,
-            plan,
-            next_fade.clone(),
-            in_loop,
-        );
+        let incoming_src =
+            crate::transition::TransitionSource::incoming(src, plan, next_fade.clone(), in_loop);
         let incoming_delay_frames =
             u64::from(plan.in_delay_ms).saturating_mul(u64::from(meta.rate)) / 1000;
         let mix_total_frames =
@@ -1813,6 +1813,128 @@ impl NativeEngine {
         }
     }
 
+    /// Record a decoded chunklet in the timeline without queueing it.
+    /// Streaming seeks past the decoded span use this to race the decoder
+    /// to the target: the playing queue keeps its current length, so the
+    /// backpressure cap sees nothing to wait for, and the seek landing
+    /// appends the tail from the target chunk. If the seek never lands
+    /// (timeout / a newer seek), [`Self::flush_held`] queues the tail so
+    /// playback still has the missing audio.
+    pub fn append_chunk_held(
+        &self,
+        track_id: &str,
+        gen: u64,
+        chunk: std::sync::Arc<Decoded>,
+    ) -> Result<()> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| PlaybackError::Audio("lock".into()))?;
+        let queued = st.primary.len();
+        match st.current.as_mut() {
+            Some(Current::Prog(p)) if p.id == track_id && p.gen == gen => {
+                let end = p.decoded_span_ms() + chunk.duration_ms;
+                let frames = chunk.pcm.len() as u64 / chunk.channels.max(1) as u64;
+                let end_frame = p.cum_frames.last().copied().unwrap_or(0) + frames;
+                p.energies.push(rms_i16(&chunk.pcm));
+                p.chunks.push(chunk);
+                p.cum_ms.push(end);
+                p.cum_frames.push(end_frame);
+                p.release_played(queued);
+                Ok(())
+            }
+            _ => Err(PlaybackError::Audio("stale pipeline chunk dropped".into())),
+        }
+    }
+
+    /// Replace a streaming timeline with one that starts at `origin_ms`
+    /// (seek fast-forward/rewind). The gap between the old and new position
+    /// is skipped, not decoded: the first Chunklet already starts at
+    /// `origin_ms`, and `skip_ms` is the offset into it that playback
+    /// resumes from. Old chunks and the PCM part file are discarded — the
+    /// part file is contiguous from zero and can no longer describe the
+    /// tail, so the caller also stops writing it.
+    pub fn restart_progressive(
+        &self,
+        track_id: &str,
+        gen: u64,
+        chunk: std::sync::Arc<Decoded>,
+        origin_ms: u64,
+        skip_ms: u64,
+    ) -> Result<()> {
+        let vol = self.volume();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| PlaybackError::Audio("lock".into()))?;
+        let fade = crate::transition::FadeControl::new();
+        let EngineState {
+            primary,
+            primary_fade,
+            current,
+            ..
+        } = &mut *st;
+        let Some(Current::Prog(p)) = current.as_mut() else {
+            return Err(PlaybackError::Audio("stale pipeline chunk dropped".into()));
+        };
+        if p.id != track_id || p.gen != gen {
+            return Err(PlaybackError::Audio("stale pipeline chunk dropped".into()));
+        }
+        let was_paused = primary.is_paused();
+        primary.stop();
+        let frames = chunk.pcm.len() as u64 / chunk.channels.max(1) as u64;
+        p.chunks.clear();
+        p.energies.clear();
+        p.cum_ms.clear();
+        p.cum_frames.clear();
+        p.part = None;
+        p.gap = None;
+        p.dropped = 0;
+        p.base = 0;
+        p.appended = 1;
+        p.origin_ms = origin_ms;
+        p.seek_pos = Some((0, skip_ms, Instant::now()));
+        p.energies.push(rms_i16(&chunk.pcm));
+        p.cum_ms.push(origin_ms.saturating_add(chunk.duration_ms));
+        p.cum_frames.push(frames);
+        p.chunks.push(chunk.clone());
+        primary.set_volume(vol);
+        primary.append(Self::source_for(&chunk, skip_ms, fade.clone()));
+        if was_paused {
+            primary.pause();
+        } else {
+            primary.play();
+        }
+        *primary_fade = fade;
+        Ok(())
+    }
+
+    /// Queue every decoded-but-unqueued chunklet at the tail. No-op when
+    /// the mixer already holds the whole decoded timeline.
+    pub fn flush_held(&self, track_id: &str, gen: u64) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let fade = st.primary_fade.clone();
+        let EngineState {
+            primary, current, ..
+        } = &mut *st;
+        let Some(Current::Prog(p)) = current.as_mut() else {
+            return;
+        };
+        if p.id != track_id || p.gen != gen {
+            return;
+        }
+        while p.base + p.appended < p.dropped + p.chunks.len() {
+            let idx = (p.base + p.appended).saturating_sub(p.dropped);
+            let Some(chunk) = p.chunks.get(idx) else {
+                break;
+            };
+            primary.append(Self::source_for(chunk, 0, fade.clone()));
+            p.appended += 1;
+        }
+    }
+
     /// Mark all chunklets appended (end-of-track detection enabled).
     pub fn finish_chunks(&self, track_id: &str, gen: u64) -> Result<()> {
         let mut st = self
@@ -1829,11 +1951,14 @@ impl NativeEngine {
     }
 
     pub fn current_id(&self) -> Option<String> {
-        self.state.lock().ok().and_then(|st| match st.current.as_ref() {
-            Some(Current::File { id, .. }) => Some(id.clone()),
-            Some(Current::Prog(p)) => Some(p.id.clone()),
-            None => None,
-        })
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| match st.current.as_ref() {
+                Some(Current::File { id, .. }) => Some(id.clone()),
+                Some(Current::Prog(p)) => Some(p.id.clone()),
+                None => None,
+            })
     }
 
     /// Decoded span in ms (full duration for single-source tracks).
@@ -1919,9 +2044,10 @@ impl NativeEngine {
             .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
             .map_err(|e| PlaybackError::Decode(format!("codec: {e}")))?;
         let mut writer = crate::pcm_cache::PartWriter::create(&track_id, 0, rate, channels)?;
-        let result = decode_opened((format, tid, rate, channels, decoder), &mut |buf: &[f32]| {
-            writer.append(buf)
-        });
+        let result = decode_opened(
+            (format, tid, rate, channels, decoder),
+            &mut |buf: &[f32]| writer.append(buf),
+        );
         match result {
             Ok((_, _, duration_ms)) => {
                 writer.finish()?;
@@ -2142,7 +2268,7 @@ impl NativeEngine {
                 *queued_at = Instant::now();
                 *energy = EnergyWin::default();
                 st.mix = Some(mix_handle);
-                return Ok(SeekOutcome::Applied);
+                Ok(SeekOutcome::Applied)
             }
             Some(Current::Prog(p)) => {
                 p.release_played(primary.len());
@@ -2265,16 +2391,12 @@ impl NativeEngine {
         let paused = st.primary.is_paused();
         let empty = st.primary.empty();
         let raw_ms = st.primary.get_pos().as_millis() as u64;
-        let mix_progress = st
-            .mix
-            .as_ref()
-            .and_then(|m| m.mix_progress())
-            .or_else(|| {
-                st.outgoing_span.map(|(started, total)| {
-                    let el = started.elapsed().as_millis() as f32;
-                    (el / total.max(1) as f32).clamp(0.0, 1.0)
-                })
-            });
+        let mix_progress = st.mix.as_ref().and_then(|m| m.mix_progress()).or_else(|| {
+            st.outgoing_span.map(|(started, total)| {
+                let el = started.elapsed().as_millis() as f32;
+                (el / total.max(1) as f32).clamp(0.0, 1.0)
+            })
+        });
         // While `staged_next` is still waiting for the midpoint (0.0..0.50), keep
         // reporting Track A's frame; once promoted (>= 0.50), report Track B's frame!
         let mix_frame = st.mix.as_ref().map(|m| {

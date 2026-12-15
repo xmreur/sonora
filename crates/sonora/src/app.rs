@@ -323,7 +323,7 @@ fn default_binding(action: Action) -> Binding {
         alt,
     };
     match action {
-        Action::PlayPause => b(&[egui::Key::Enter, egui::Key::Space], false, false, false),
+        Action::PlayPause => b(&[egui::Key::Space], false, false, false),
         Action::Previous => b(&[egui::Key::ArrowLeft], true, false, false),
         Action::Next => b(&[egui::Key::ArrowRight], true, false, false),
         Action::SeekBack => b(&[egui::Key::ArrowLeft], false, true, false),
@@ -453,7 +453,7 @@ impl Default for Settings {
             native_fs: false,
             immersive: true,
             im_layout: ImLayout::Split,
-            im_bg: ImBg::Dynamic,
+            im_bg: ImBg::DynamicBlended,
             motion_covers: true,
             im_cover: ImCover::Animated,
             im_blur: 24.0,
@@ -2958,7 +2958,12 @@ impl SonoraApp {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(210.0);
-                ui.label(RichText::new("Track Transitions").size(13.0).strong().color(c::TEXT));
+                ui.label(
+                    RichText::new("Track Transitions")
+                        .size(13.0)
+                        .strong()
+                        .color(c::TEXT),
+                );
                 ui.add_space(4.0);
                 for &mode in shell::TransitionMode::ALL {
                     let selected = self.settings.transition.mode == mode;
@@ -3675,6 +3680,7 @@ mod tests {
         assert_eq!(Settings::default().home_storefront, "");
         let pinned: Settings = serde_json::from_str(r#"{"home_storefront":"jp"}"#).unwrap();
         assert_eq!(pinned.home_storefront, "jp");
+        assert_eq!(Settings::default().im_bg, ImBg::DynamicBlended);
     }
 
     #[test]
@@ -3685,7 +3691,7 @@ mod tests {
             default_binding(Action::PlayPause)
         );
         let play = default_binding(Action::PlayPause);
-        assert!(play.keys.contains(&"Enter".to_string()));
+        assert!(!play.keys.contains(&"Enter".to_string()));
         assert!(play.keys.contains(&"Space".to_string()));
 
         let space = Binding {

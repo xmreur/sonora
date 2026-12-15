@@ -720,7 +720,11 @@ impl LyricsUi {
             .iter()
             .rev()
             .find(|l| !l.text.trim().is_empty())?;
-        let word_end = last.words.last().and_then(|w| w.end_ms).filter(|&e| e > last.ms);
+        let word_end = last
+            .words
+            .last()
+            .and_then(|w| w.end_ms)
+            .filter(|&e| e > last.ms);
         Some(
             last.end_ms
                 .or(word_end)

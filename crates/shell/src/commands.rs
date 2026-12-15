@@ -1929,10 +1929,12 @@ async fn ensure_transition_pcm(state: &AppState, next: &QueueItem) -> Result<Str
         let path = track.path.clone();
         if !am_playback::pcm_cache::is_cached(&key) {
             let k = key.clone();
-            tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_audio_file(k, &path))
-                .await
-                .map_err(|e| format!("prime file task: {e}"))?
-                .map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                am_playback::audio::NativeEngine::prime_audio_file(k, &path)
+            })
+            .await
+            .map_err(|e| format!("prime file task: {e}"))?
+            .map_err(|e| e.to_string())?;
         }
         return Ok(key);
     }
@@ -1948,10 +1950,12 @@ async fn ensure_transition_pcm(state: &AppState, next: &QueueItem) -> Result<Str
         let key = entry.id.clone();
         if !am_playback::pcm_cache::is_cached(&key) {
             let k = key.clone();
-            tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_audio_file(k, &path))
-                .await
-                .map_err(|e| format!("prime download task: {e}"))?
-                .map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                am_playback::audio::NativeEngine::prime_audio_file(k, &path)
+            })
+            .await
+            .map_err(|e| format!("prime download task: {e}"))?
+            .map_err(|e| e.to_string())?;
         }
         return Ok(key);
     }
@@ -1977,10 +1981,12 @@ async fn ensure_transition_pcm(state: &AppState, next: &QueueItem) -> Result<Str
         let key = entry.id.clone();
         if !am_playback::pcm_cache::is_cached(&key) {
             let k = key.clone();
-            tokio::task::spawn_blocking(move || am_playback::audio::NativeEngine::prime_audio_file(k, &path))
-                .await
-                .map_err(|e| format!("prime download task: {e}"))?
-                .map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                am_playback::audio::NativeEngine::prime_audio_file(k, &path)
+            })
+            .await
+            .map_err(|e| format!("prime download task: {e}"))?
+            .map_err(|e| e.to_string())?;
         }
         return Ok(key);
     }
@@ -2038,8 +2044,8 @@ pub async fn player_transition_next(
     let fallback_out_dur = start_status.duration_ms;
     let scan_id = resolved_id.clone();
     let (pcm_meta, plan) = tokio::task::spawn_blocking(move || {
-        let in_meta = am_playback::pcm_cache::probe(&scan_id)
-            .ok_or_else(|| "pcm miss".to_string())?;
+        let in_meta =
+            am_playback::pcm_cache::probe(&scan_id).ok_or_else(|| "pcm miss".to_string())?;
         let in_path = am_playback::pcm_cache::final_path(&scan_id);
         let out_ref = out_info.as_ref().map(|(_, p, m)| (p.as_path(), m));
         let plan = am_playback::TransitionPlan::build(
