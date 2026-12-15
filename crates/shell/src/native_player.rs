@@ -362,7 +362,9 @@ impl NativePlayer {
     /// Tokio reactor. Targets past the decoded span are dropped.
     pub fn try_seek_sync(&self, position_ms: u64) -> Result<(), String> {
         let inner = self.inner()?;
-        Self::ensure_engine(&inner)?;
+        if !Self::engine_open(&inner) {
+            return Ok(());
+        }
         {
             let g = inner.engine.lock().map_err(|e| e.to_string())?;
             let engine = g.as_ref().ok_or_else(|| "audio engine gone".to_string())?;
@@ -381,7 +383,10 @@ impl NativePlayer {
             .ok_or_else(|| "native player not initialised".into())
     }
 
-    /// Lazily create the audio engine (no audio device in CI/headless until play).
+    fn engine_open(inner: &Inner) -> bool {
+        inner.engine.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     fn ensure_engine(inner: &Arc<Inner>) -> Result<(), String> {
         let mut g = inner.engine.lock().map_err(|e| e.to_string())?;
         // A dead callback never produces samples again. Drop it so the
@@ -928,7 +933,9 @@ impl NativePlayer {
 
     pub fn pause(&self) -> Result<(), String> {
         let inner = self.inner()?;
-        Self::ensure_engine(&inner)?;
+        if !Self::engine_open(&inner) {
+            return Ok(());
+        }
         inner
             .engine
             .lock()
@@ -1006,7 +1013,12 @@ impl NativePlayer {
     /// are ignored; a newer seek supersedes an older wait.
     pub async fn seek(&self, position_ms: u64) -> Result<(), String> {
         let inner = self.inner()?;
-        Self::ensure_engine(&inner)?;
+        // No output yet: a seek cannot land anywhere. Opening a device
+        // here used to fault the Windows test host (WASAPI) as soon as
+        // the jam guest tests dropped the player.
+        if !Self::engine_open(&inner) {
+            return Ok(());
+        }
         let id0 = Self::engine_id(&inner);
         let gen0 = inner.pipe_gen.load(Ordering::Relaxed);
         // Every request takes ownership of the wait. An older call exits
@@ -2193,6 +2205,19 @@ mod tests {
         assert_eq!(n.status().track_id.as_deref(), Some("newer"));
         n.stop_if_current(newer).unwrap();
         assert_eq!(n.status().track_id, None);
+    }
+
+    #[tokio::test]
+    async fn idle_transport_does_not_open_a_device() {
+        let n = NativePlayer::new();
+        n.seek(1_000).await.unwrap();
+        n.pause().unwrap();
+        n.try_seek_sync(2_000).unwrap();
+        let inner = n.inner().unwrap();
+        assert!(
+            inner.engine.lock().unwrap().is_none(),
+            "seek/pause with nothing playing must not open an output"
+        );
     }
 
     #[test]
