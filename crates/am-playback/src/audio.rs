@@ -2268,7 +2268,7 @@ impl NativeEngine {
                 *queued_at = Instant::now();
                 *energy = EnergyWin::default();
                 st.mix = Some(mix_handle);
-                return Ok(SeekOutcome::Applied);
+                Ok(SeekOutcome::Applied)
             }
             Some(Current::Prog(p)) => {
                 p.release_played(primary.len());

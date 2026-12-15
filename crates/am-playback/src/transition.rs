@@ -61,7 +61,7 @@ pub fn process_rss_mb() -> Option<usize> {
 
 /// True when process RSS is comfortably under [`RSS_GUARD_MB`].
 pub fn rss_under_budget() -> bool {
-    process_rss_mb().map_or(true, |mb| mb < RSS_GUARD_MB)
+    process_rss_mb().is_none_or(|mb| mb < RSS_GUARD_MB)
 }
 
 /// Available track-to-track transition modes.
@@ -526,6 +526,7 @@ pub struct PhraseAnalysis {
 
 /// Stream a 100 Hz onset flux + 12-bin chroma pass over `[start_frame, end_frame)`.
 /// Uses only a tiny ~18 KB chunk read buffer.
+#[allow(clippy::too_many_arguments)]
 fn scan_flux_and_chroma(
     file: &mut std::fs::File,
     meta: &PcmMeta,
@@ -768,13 +769,17 @@ pub fn analyze_global_bpm_key(path: &Path, meta: &PcmMeta) -> Option<GlobalTrack
     let inv_p = 1.0 / valid_probes as f32;
     let mut best_lag = 50usize;
     let mut best_score = 0.0f32;
-    for lag in MIN_LAG..=MAX_LAG {
+    for (lag, score) in lag_scores
+        .iter_mut()
+        .enumerate()
+        .skip(MIN_LAG)
+        .take(MAX_LAG - MIN_LAG + 1)
+    {
         let bpm = 6000.0 / lag as f32;
         let prior = 1.0 - ((bpm - 120.0) / 150.0).powi(2) * 0.16;
-        let s = lag_scores[lag] * inv_p * prior;
-        lag_scores[lag] = s;
-        if s > best_score {
-            best_score = s;
+        *score *= inv_p * prior;
+        if *score > best_score {
+            best_score = *score;
             best_lag = lag;
         }
     }
@@ -1757,10 +1762,8 @@ impl WsolaStretcher {
     where
         F: FnMut() -> Option<f32>,
     {
-        if self.out_read_frame >= self.out_valid_frames {
-            if !self.synthesize_hop(cur_rate, pull) {
-                return None;
-            }
+        if self.out_read_frame >= self.out_valid_frames && !self.synthesize_hop(cur_rate, pull) {
+            return None;
         }
         let sample = self.out_ola[self.out_read_frame * self.channels + self.out_ch];
         self.out_ch += 1;
@@ -2625,13 +2628,16 @@ impl<S> MixHandle<S> {
     }
 }
 
+/// Incoming mix: source, fade, frames of delay left, frames mixed, mix length.
+type IncomingMix<S> = (TransitionSource<S>, Arc<FadeControl>, u64, u64, u64);
+
 /// Single `rodio::Source` executing sample-exact transitions with live
 /// `mix_progress` telemetry, optional 1–2 bar beat looping, WSOLA tempo glide,
 /// 3-band DJ EQ, and immediate memory release of outgoing buffers upon completion.
 pub struct MixSource<S> {
     active: TransitionSource<S>,
     active_fade: Arc<FadeControl>,
-    incoming: Option<(TransitionSource<S>, Arc<FadeControl>, u64, u64, u64)>, // (src, fade, delay_frames_left, mix_frames_done, mix_total_frames)
+    incoming: Option<IncomingMix<S>>,
     handle: Arc<MixHandle<S>>,
     channels: u16,
     ch_cursor: usize,
@@ -2899,7 +2905,11 @@ mod tests {
                 let phase = i % beat_frames;
                 if phase < (rate as usize / 18) {
                     let kt = phase as f32 / rate as f32;
-                    let accent = if beat_idx % 4 == 0 { 0.85 } else { 0.55 };
+                    let accent = if beat_idx.is_multiple_of(4) {
+                        0.85
+                    } else {
+                        0.55
+                    };
                     accent * (-kt * 45.0).exp() * (2.0 * PI * 72.0 * kt).sin()
                 } else {
                     0.0
