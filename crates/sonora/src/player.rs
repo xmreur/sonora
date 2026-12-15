@@ -700,7 +700,10 @@ impl MixVisualState {
     /// while the visual mix is still active.
     pub fn step(&mut self) -> bool {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_step).as_secs_f32().clamp(0.0, 0.1);
+        let dt = now
+            .duration_since(self.last_step)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
         self.last_step = now;
         if !self.active {
             return false;
@@ -1845,12 +1848,7 @@ impl SonoraApp {
         }
     }
 
-    fn on_transition_committed(
-        &mut self,
-        next_idx: usize,
-        out: PlayOutcome,
-        ctx: &egui::Context,
-    ) {
+    fn on_transition_committed(&mut self, next_idx: usize, out: PlayOutcome, ctx: &egui::Context) {
         let Some(entry) = self.player.queue.get(next_idx).cloned() else {
             return;
         };

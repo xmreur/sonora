@@ -1327,8 +1327,7 @@ impl SonoraApp {
         };
         let need_still = cover_shown
             && motion_front.is_none()
-            && (mix <= 0.001
-                || (self.fs.blend_last.is_none() && self.fs.blend_prev.is_none()));
+            && (mix <= 0.001 || (self.fs.blend_last.is_none() && self.fs.blend_prev.is_none()));
         let still_tex = if need_still {
             art.as_deref().and_then(|a| {
                 self.covers.pin(a, 600);
@@ -1704,8 +1703,8 @@ impl SonoraApp {
     /// keeps the transition itself at the display rate.
     fn fs_warm_meta(&mut self, ui: &egui::Ui, title: &str, artist: &str, album: &str, mix: f32) {
         const STEPS: u8 = 8; // 36→22 px in 2 px quantized steps
-        // Never compete with the animation, and never bloat the permanent font
-        // atlas with 36..24 px glyphs while already settled in blended mode.
+                             // Never compete with the animation, and never bloat the permanent font
+                             // atlas with 36..24 px glyphs while already settled in blended mode.
         if mix > 0.001 {
             return;
         }

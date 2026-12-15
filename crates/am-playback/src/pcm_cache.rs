@@ -224,8 +224,10 @@ impl PartWriter {
         }
         self.s16_buf.clear();
         self.s16_buf.reserve(pcm.len());
-        self.s16_buf
-            .extend(pcm.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16));
+        self.s16_buf.extend(
+            pcm.iter()
+                .map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16),
+        );
         // SAFETY: i16 and u8 are both plain data; the byte view borrows
         // `s16_buf` for exactly this write call, same endianness both ends.
         let bytes = unsafe {

@@ -688,11 +688,7 @@ impl NativePlayer {
         inner.pipe_gen.fetch_add(1, Ordering::Relaxed);
         inner.wake_file();
         *inner.pipe_error.lock().map_err(|e| e.to_string())? = None;
-        let prev_meta = inner
-            .meta
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let prev_meta = inner.meta.lock().map(|g| g.clone()).unwrap_or_default();
         if let Ok(mut mp) = inner.mix_pair.lock() {
             *mp = Some(MixMetaPair {
                 from_meta: prev_meta,
@@ -739,11 +735,7 @@ impl NativePlayer {
         plan: am_playback::TransitionPlan,
     ) -> Result<bool, String> {
         let inner = self.inner()?;
-        let from_meta = inner
-            .meta
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let from_meta = inner.meta.lock().map(|g| g.clone()).unwrap_or_default();
         let staged = {
             let g = inner.engine.lock().map_err(|e| e.to_string())?;
             let engine = g.as_ref().ok_or_else(|| "audio engine gone".to_string())?;
@@ -828,7 +820,9 @@ impl NativePlayer {
     }
 
     /// On-disk PCM file info `(track_id, path, meta)` for the live track, if available.
-    pub fn current_pcm_info(&self) -> Option<(String, std::path::PathBuf, am_playback::pcm_cache::PcmMeta)> {
+    pub fn current_pcm_info(
+        &self,
+    ) -> Option<(String, std::path::PathBuf, am_playback::pcm_cache::PcmMeta)> {
         let inner = self.inner.as_ref()?;
         let g = inner.engine.lock().ok()?;
         g.as_ref()?.current_pcm_info()
@@ -893,7 +887,11 @@ impl NativePlayer {
                 if rss.is_some_and(|mb| mb >= am_playback::RSS_GUARD_MB) {
                     break;
                 }
-                let max_tracks = if rss.is_some_and(|mb| mb >= 280) { 1 } else { 2 };
+                let max_tracks = if rss.is_some_and(|mb| mb >= 280) {
+                    1
+                } else {
+                    2
+                };
                 if fetched >= max_tracks {
                     break;
                 }
@@ -2211,12 +2209,12 @@ mod tests {
         let n = NativePlayer::new();
         let p1 = n.acquire_prefetch_permit().await.expect("first permit");
         let n2 = n.clone();
-        let blocked = tokio::time::timeout(
-            Duration::from_millis(25),
-            n2.acquire_prefetch_permit(),
-        )
-        .await;
-        assert!(blocked.is_err(), "second caller must wait while permit is held");
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(25), n2.acquire_prefetch_permit()).await;
+        assert!(
+            blocked.is_err(),
+            "second caller must wait while permit is held"
+        );
         drop(p1);
         assert!(
             n.acquire_prefetch_permit().await.is_some(),

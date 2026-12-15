@@ -1311,8 +1311,7 @@ impl EngineState {
             let hs = mix.state();
             let mp = mix.mix_progress();
             let should_promote = hs == crate::transition::HANDOFF_COMPLETED
-                || (hs == crate::transition::HANDOFF_OVERLAPPING
-                    && mp.is_some_and(|p| p >= 0.50));
+                || (hs == crate::transition::HANDOFF_OVERLAPPING && mp.is_some_and(|p| p >= 0.50));
             if should_promote {
                 if let Some(next) = self.staged_next.take() {
                     self.current = Some(Current::File {
@@ -1482,9 +1481,7 @@ impl NativeEngine {
         let meta = crate::pcm_cache::probe(&track_id)
             .ok_or_else(|| PlaybackError::Audio("pcm miss".into()))?;
         let path = crate::pcm_cache::final_path(&track_id);
-        let start_frame = plan
-            .incoming_start_frame
-            .min(meta.frames.saturating_sub(1));
+        let start_frame = plan.incoming_start_frame.min(meta.frames.saturating_sub(1));
         let start_ms = start_frame.saturating_mul(1000) / u64::from(meta.rate.max(1));
         let src = FilePcm::open_staged(&path, meta.rate, meta.channels, start_frame, meta.frames)?;
         let in_loop = if plan.loop_spec.target == crate::transition::LoopTarget::Incoming {
@@ -1560,9 +1557,7 @@ impl NativeEngine {
         let meta = crate::pcm_cache::probe(&track_id)
             .ok_or_else(|| PlaybackError::Audio("pcm miss".into()))?;
         let path = crate::pcm_cache::final_path(&track_id);
-        let start_frame = plan
-            .incoming_start_frame
-            .min(meta.frames.saturating_sub(1));
+        let start_frame = plan.incoming_start_frame.min(meta.frames.saturating_sub(1));
         let start_ms = start_frame.saturating_mul(1000) / u64::from(meta.rate.max(1));
         // Pre-open and prime the first chunk OUTSIDE the engine lock (low read-ahead).
         let src = FilePcm::open_staged(&path, meta.rate, meta.channels, start_frame, meta.frames)?;
@@ -1579,12 +1574,8 @@ impl NativeEngine {
             None
         };
         let next_fade = crate::transition::FadeControl::new();
-        let incoming_src = crate::transition::TransitionSource::incoming(
-            src,
-            plan,
-            next_fade.clone(),
-            in_loop,
-        );
+        let incoming_src =
+            crate::transition::TransitionSource::incoming(src, plan, next_fade.clone(), in_loop);
         let incoming_delay_frames =
             u64::from(plan.in_delay_ms).saturating_mul(u64::from(meta.rate)) / 1000;
         let mix_total_frames =
@@ -1960,11 +1951,14 @@ impl NativeEngine {
     }
 
     pub fn current_id(&self) -> Option<String> {
-        self.state.lock().ok().and_then(|st| match st.current.as_ref() {
-            Some(Current::File { id, .. }) => Some(id.clone()),
-            Some(Current::Prog(p)) => Some(p.id.clone()),
-            None => None,
-        })
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| match st.current.as_ref() {
+                Some(Current::File { id, .. }) => Some(id.clone()),
+                Some(Current::Prog(p)) => Some(p.id.clone()),
+                None => None,
+            })
     }
 
     /// Decoded span in ms (full duration for single-source tracks).
@@ -2050,9 +2044,10 @@ impl NativeEngine {
             .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
             .map_err(|e| PlaybackError::Decode(format!("codec: {e}")))?;
         let mut writer = crate::pcm_cache::PartWriter::create(&track_id, 0, rate, channels)?;
-        let result = decode_opened((format, tid, rate, channels, decoder), &mut |buf: &[f32]| {
-            writer.append(buf)
-        });
+        let result = decode_opened(
+            (format, tid, rate, channels, decoder),
+            &mut |buf: &[f32]| writer.append(buf),
+        );
         match result {
             Ok((_, _, duration_ms)) => {
                 writer.finish()?;
@@ -2396,16 +2391,12 @@ impl NativeEngine {
         let paused = st.primary.is_paused();
         let empty = st.primary.empty();
         let raw_ms = st.primary.get_pos().as_millis() as u64;
-        let mix_progress = st
-            .mix
-            .as_ref()
-            .and_then(|m| m.mix_progress())
-            .or_else(|| {
-                st.outgoing_span.map(|(started, total)| {
-                    let el = started.elapsed().as_millis() as f32;
-                    (el / total.max(1) as f32).clamp(0.0, 1.0)
-                })
-            });
+        let mix_progress = st.mix.as_ref().and_then(|m| m.mix_progress()).or_else(|| {
+            st.outgoing_span.map(|(started, total)| {
+                let el = started.elapsed().as_millis() as f32;
+                (el / total.max(1) as f32).clamp(0.0, 1.0)
+            })
+        });
         // While `staged_next` is still waiting for the midpoint (0.0..0.50), keep
         // reporting Track A's frame; once promoted (>= 0.50), report Track B's frame!
         let mix_frame = st.mix.as_ref().map(|m| {

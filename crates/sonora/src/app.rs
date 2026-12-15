@@ -2958,7 +2958,12 @@ impl SonoraApp {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(210.0);
-                ui.label(RichText::new("Track Transitions").size(13.0).strong().color(c::TEXT));
+                ui.label(
+                    RichText::new("Track Transitions")
+                        .size(13.0)
+                        .strong()
+                        .color(c::TEXT),
+                );
                 ui.add_space(4.0);
                 for &mode in shell::TransitionMode::ALL {
                     let selected = self.settings.transition.mode == mode;
