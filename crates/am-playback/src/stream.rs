@@ -335,6 +335,11 @@ pub struct ProgressiveCtx {
     kind: CtxKind,
     done: usize,
     from_cache: bool,
+    /// Per-sample plaintext flags. A seek can decrypt a window out of order
+    /// (jumping over the gap), so decryption can no longer assume the
+    /// `..done` prefix is the only plain part. Re-decrypting a sample would
+    /// corrupt it, hence the explicit map.
+    decrypted: Vec<bool>,
 }
 
 enum CtxKind {
@@ -377,6 +382,15 @@ impl LiveDecryptor {
     }
 }
 
+/// Initial plaintext flags for a freshly built context: cached/plain bytes
+/// are already decrypted, a live CENC context starts fully encrypted.
+fn decrypted_flags(kind: &CtxKind) -> Vec<bool> {
+    match kind {
+        CtxKind::Plain => vec![true],
+        CtxKind::Encrypted { layout, live } => vec![live.is_none(); layout.sample_count()],
+    }
+}
+
 impl ProgressiveCtx {
     /// Play a decrypted m4a already on disk (download library or cache copy).
     /// Layout parse matches the cache-hit path; a DRM-free upload that has
@@ -388,18 +402,22 @@ impl ProgressiveCtx {
         }
         cenc::relabel_enca(&mut bytes);
         if let Ok(layout) = cenc::select_layout(&bytes) {
+            let kind = CtxKind::Encrypted { layout, live: None };
             return Ok(Self {
+                decrypted: decrypted_flags(&kind),
                 adam_id: adam_id.to_string(),
                 plain: Arc::new(bytes),
-                kind: CtxKind::Encrypted { layout, live: None },
+                kind,
                 done: 0,
                 from_cache: true,
             });
         }
+        let kind = CtxKind::Plain;
         Ok(Self {
+            decrypted: decrypted_flags(&kind),
             adam_id: adam_id.to_string(),
             plain: Arc::new(bytes),
-            kind: CtxKind::Plain,
+            kind,
             done: 0,
             from_cache: true,
         })
@@ -470,10 +488,12 @@ impl ProgressiveCtx {
         if let Some(mut cached) = crate::cache::load(playback_id) {
             cenc::relabel_enca(&mut cached);
             let layout = cenc::select_layout(&cached)?;
+            let kind = CtxKind::Encrypted { layout, live: None };
             return Ok(Self {
+                decrypted: decrypted_flags(&kind),
                 adam_id: playback_id.to_string(),
                 plain: Arc::new(cached),
-                kind: CtxKind::Encrypted { layout, live: None },
+                kind,
                 done: 0,
                 from_cache: true,
             });
@@ -495,10 +515,12 @@ impl ProgressiveCtx {
                     "sonora native: {playback_id} bearer={bearer_ms}ms webplayback={}ms plain download",
                     resolve_ms - bearer_ms,
                 );
+                let kind = CtxKind::Plain;
                 Ok(Self {
+                    decrypted: decrypted_flags(&kind),
                     adam_id: playback_id.to_string(),
                     plain: Arc::new(plain),
-                    kind: CtxKind::Plain,
+                    kind,
                     done: 0,
                     from_cache: false,
                 })
@@ -603,19 +625,21 @@ impl ProgressiveCtx {
                 if priority == Priority::Background && play_demand() {
                     return Err(PlaybackError::Yielded);
                 }
+                let kind = CtxKind::Encrypted {
+                    layout,
+                    live: Some(LiveDecryptor::new(
+                        foreground,
+                        key_id,
+                        cdm,
+                        cdm_session,
+                        session,
+                    )),
+                };
                 Ok(Self {
+                    decrypted: decrypted_flags(&kind),
                     adam_id: playback_id.to_string(),
                     plain: Arc::new(cipher),
-                    kind: CtxKind::Encrypted {
-                        layout,
-                        live: Some(LiveDecryptor::new(
-                            foreground,
-                            key_id,
-                            cdm,
-                            cdm_session,
-                            session,
-                        )),
-                    },
+                    kind,
                     done: 0,
                     from_cache: false,
                 })
@@ -655,6 +679,72 @@ impl ProgressiveCtx {
         Arc::clone(&self.plain)
     }
 
+    /// Round a sample count up to a whole fragment. Decodable prefixes must
+    /// end at an `mdat` boundary, so out-of-order seeks decode through the
+    /// end of the fragment holding the last wanted sample.
+    pub fn aligned_end(&self, want: usize) -> usize {
+        match &self.kind {
+            CtxKind::Plain => 1,
+            CtxKind::Encrypted { layout, .. } => layout.aligned_end(want),
+        }
+    }
+
+    /// Put the decrypt frontier at `end`. A seek jump resumes the next
+    /// `decrypt_next` at the window it just decoded. The frontier must
+    /// move backward too: a later seek back into the skipped gap would
+    /// otherwise walk still-encrypted samples.
+    pub fn set_done(&mut self, end: usize) {
+        self.done = end.min(self.total_samples());
+    }
+
+    /// Decrypt every still-encrypted sample in `[start, end)`, leaving
+    /// already-plain samples untouched. Samples are independent, so this
+    /// works for out-of-order windows (seek fast-forward).
+    pub fn ensure_decrypted(&mut self, start: usize, end: usize) -> Result<()> {
+        let total = self.total_samples();
+        let start = start.min(total);
+        let end = end.min(total);
+        if start >= end {
+            return Ok(());
+        }
+        match &mut self.kind {
+            CtxKind::Plain => Ok(()),
+            CtxKind::Encrypted { layout, live } => {
+                let Some(state) = live else {
+                    return Ok(());
+                };
+                let mut i = start;
+                while i < end {
+                    if self.decrypted.get(i).copied().unwrap_or(false) {
+                        i += 1;
+                        continue;
+                    }
+                    let run = i;
+                    while i < end && !self.decrypted.get(i).copied().unwrap_or(false) {
+                        i += 1;
+                    }
+                    let buf = Arc::make_mut(&mut self.plain);
+                    let cdm = &state.cdm;
+                    let key_id = &state.key_id;
+                    cenc::decrypt_samples(
+                        buf,
+                        key_id,
+                        layout,
+                        run..i,
+                        &mut |data, kid, iv, subs| {
+                            cdm.decrypt(data, kid, iv, subs)
+                                .map_err(PlaybackError::Decrypt)
+                        },
+                    )?;
+                    for flag in &mut self.decrypted[run..i] {
+                        *flag = true;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn adam_id(&self) -> &str {
         &self.adam_id
     }
@@ -684,27 +774,7 @@ impl ProgressiveCtx {
             CtxKind::Encrypted { layout, .. } => layout.aligned_end(self.done + n),
         }
         .min(total);
-        match &mut self.kind {
-            CtxKind::Plain => {}
-            CtxKind::Encrypted { layout, live } => match live {
-                None => {}
-                Some(state) => {
-                    let buf = Arc::make_mut(&mut self.plain);
-                    let cdm = &state.cdm;
-                    let key_id = &state.key_id;
-                    cenc::decrypt_samples(
-                        buf,
-                        key_id,
-                        layout,
-                        self.done..end,
-                        &mut |data, kid, iv, subs| {
-                            cdm.decrypt(data, kid, iv, subs)
-                                .map_err(PlaybackError::Decrypt)
-                        },
-                    )?;
-                }
-            },
-        }
+        self.ensure_decrypted(self.done, end)?;
         self.done = end;
         Ok(())
     }

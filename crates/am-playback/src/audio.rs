@@ -426,6 +426,15 @@ impl PrefixDecoder {
         })
     }
 
+    /// Like [`Self::new`], but the first `skip` audio packets are treated as
+    /// already decoded. A seek uses this to start decoding at the target
+    /// sample without decrypting/decoding everything before it.
+    pub fn new_at(prefix: &[u8], skip: usize) -> Result<Self> {
+        let mut decoder = Self::new(prefix)?;
+        decoder.fed = skip;
+        Ok(decoder)
+    }
+
     pub fn rate(&self) -> u32 {
         self.rate
     }
@@ -1845,6 +1854,68 @@ impl NativeEngine {
             }
             _ => Err(PlaybackError::Audio("stale pipeline chunk dropped".into())),
         }
+    }
+
+    /// Replace a streaming timeline with one that starts at `origin_ms`
+    /// (seek fast-forward/rewind). The gap between the old and new position
+    /// is skipped, not decoded: the first Chunklet already starts at
+    /// `origin_ms`, and `skip_ms` is the offset into it that playback
+    /// resumes from. Old chunks and the PCM part file are discarded — the
+    /// part file is contiguous from zero and can no longer describe the
+    /// tail, so the caller also stops writing it.
+    pub fn restart_progressive(
+        &self,
+        track_id: &str,
+        gen: u64,
+        chunk: std::sync::Arc<Decoded>,
+        origin_ms: u64,
+        skip_ms: u64,
+    ) -> Result<()> {
+        let vol = self.volume();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| PlaybackError::Audio("lock".into()))?;
+        let fade = crate::transition::FadeControl::new();
+        let EngineState {
+            primary,
+            primary_fade,
+            current,
+            ..
+        } = &mut *st;
+        let Some(Current::Prog(p)) = current.as_mut() else {
+            return Err(PlaybackError::Audio("stale pipeline chunk dropped".into()));
+        };
+        if p.id != track_id || p.gen != gen {
+            return Err(PlaybackError::Audio("stale pipeline chunk dropped".into()));
+        }
+        let was_paused = primary.is_paused();
+        primary.stop();
+        let frames = chunk.pcm.len() as u64 / chunk.channels.max(1) as u64;
+        p.chunks.clear();
+        p.energies.clear();
+        p.cum_ms.clear();
+        p.cum_frames.clear();
+        p.part = None;
+        p.gap = None;
+        p.dropped = 0;
+        p.base = 0;
+        p.appended = 1;
+        p.origin_ms = origin_ms;
+        p.seek_pos = Some((0, skip_ms, Instant::now()));
+        p.energies.push(rms_i16(&chunk.pcm));
+        p.cum_ms.push(origin_ms.saturating_add(chunk.duration_ms));
+        p.cum_frames.push(frames);
+        p.chunks.push(chunk.clone());
+        primary.set_volume(vol);
+        primary.append(Self::source_for(&chunk, skip_ms, fade.clone()));
+        if was_paused {
+            primary.pause();
+        } else {
+            primary.play();
+        }
+        *primary_fade = fade;
+        Ok(())
     }
 
     /// Queue every decoded-but-unqueued chunklet at the tail. No-op when

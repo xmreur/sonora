@@ -274,9 +274,10 @@ pub struct PosClock {
     /// Last reported position when the seek went out: tells a stale
     /// report on the far side of the target from the landing report.
     seek_from: f64,
-    /// A local seek is still in flight. The clock stays pinned at the
-    /// target and disagreeing reports are ignored — for as long as the
-    /// backend is still decoding toward it, not a fixed 3s window.
+    /// A local seek is still in flight. Reports that still show the old
+    /// region are ignored, but the readout keeps advancing smoothly from
+    /// the target — a far seek must not freeze the clock/lyrics while the
+    /// backend decrypts toward it.
     seek_pending: bool,
     /// When the backend answered the seek; after a short grace the bar
     /// follows the player again even if no report matched the target.
@@ -327,14 +328,6 @@ impl PosClock {
     }
 
     fn est_at(&self, now: Instant) -> f64 {
-        // A seek the backend has not landed yet keeps the readout at the
-        // target, however long the decoder takes to get there.
-        if self.seek_pending {
-            return match self.duration {
-                0 => self.seek_target,
-                dur => self.seek_target.min(dur as f64),
-            };
-        }
         if !self.playing {
             return self.anchor_pos;
         }
@@ -354,10 +347,10 @@ impl PosClock {
         self.duration
     }
 
-    /// A local seek went out: pin the readout at the target (old
-    /// `markSeek`) and stay there until the player reports it has caught
-    /// up — no fixed catch-up window, however long the backend needs to
-    /// decode toward a far target.
+    /// A local seek went out: jump the readout to the target (old
+    /// `markSeek`) and keep interpolating from there — the clock never
+    /// freezes while the backend decrypts toward a far target — until the
+    /// player reports it has caught up.
     pub fn mark_seek(&mut self, position_ms: u64) {
         let now = Instant::now();
         self.seek_stamp = now;
@@ -374,7 +367,7 @@ impl PosClock {
     }
 
     /// The backend finished the seek. Reports still show the old region
-    /// for a moment; keep the target pinned until one lands on it, but
+    /// for a moment; keep ignoring them until one lands on the target, but
     /// fall back to the real position after a short grace (a no-op seek,
     /// e.g. one issued while the track is still loading).
     pub fn confirm_seek(&mut self) {
@@ -474,10 +467,11 @@ impl PosClock {
         }
 
         // A local seek is in flight or just answered: reports still show
-        // the old region while the backend decodes toward the target.
-        // Stay pinned until one lands near it; once the backend answered,
-        // a short grace covers no-op seeks, and the hard cap keeps a
-        // never-answering call from freezing the bar forever.
+        // the old region while the backend moves toward the target. Ignore
+        // them (the clock keeps advancing from the target) until one lands
+        // near it; once the backend answered, a short grace covers no-op
+        // seeks, and the hard cap keeps a never-answering call from
+        // ignoring reports forever.
         if self.seek_abort {
             self.seek_abort = false;
             self.seek_pending = false;
@@ -2987,18 +2981,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn seek_pins_then_ignores_stale_reports() {
+    fn pending_seek_keeps_the_clock_advancing() {
         let mut c = PosClock::default();
-        c.on_track_change(5_000, 100_000, true);
-        c.mark_seek(50_000);
-        assert!((c.est() as i64 - 50_000).abs() < 50);
-        // Stale pre-seek report far from the target: ignored while the
-        // player catches up.
-        c.note(4_000, true, false, 100_000);
-        assert!((c.est() as i64 - 50_000).abs() < 50);
-        // Caught up → adopted.
-        c.note(50_200, true, false, 100_000);
-        assert!(c.est() >= 50_150);
+        c.on_track_change(5_000, 240_000, true);
+        c.mark_seek(180_000);
+        // Pretend the backend has been decrypting toward the target for a
+        // while: the readout must keep moving forward from it, not freeze.
+        c.anchor_at = Instant::now() - Duration::from_millis(400);
+        let moving = c.est();
+        assert!(
+            moving >= 180_300,
+            "clock should advance from target, got {moving}"
+        );
+        // A stale pre-seek report is ignored — but the clock keeps moving.
+        c.note(9_000, true, false, 240_000);
+        assert!(
+            c.est() >= moving,
+            "stale report must not snap the clock back ({} < {moving})",
+            c.est()
+        );
+        // Caught up: the landing report is adopted.
+        c.note(180_500, true, false, 240_000);
+        assert!(c.est() >= 180_400);
     }
 
     #[test]
@@ -3009,21 +3013,28 @@ pub(crate) mod tests {
         // The pre-seek report is on the wrong side of the target: the
         // readout must not snap back to it.
         c.note(5_400, true, false, 100_000);
-        assert!((c.est() as i64 - 6_000).abs() < 50);
+        assert!(c.est() >= 6_000);
         c.note(6_050, true, false, 100_000);
         assert!(c.est() >= 6_000);
     }
 
     #[test]
-    fn pending_seek_holds_past_the_old_catchup_window() {
+    fn pending_seek_advances_past_the_old_catchup_window() {
         let mut c = PosClock::default();
         c.on_track_change(5_000, 240_000, true);
         c.mark_seek(180_000);
         // A far streaming seek can spend well over the old 3s window
-        // decoding; the readout must stay on the target meanwhile.
+        // decoding; the readout must keep moving instead of freezing while
+        // the audio catches up.
         c.seek_stamp = Instant::now() - Duration::from_secs(10);
+        c.anchor_at = Instant::now() - Duration::from_secs(2);
         c.note(9_000, true, false, 240_000);
-        assert!((c.est() as i64 - 180_000).abs() < 50);
+        assert!(
+            c.est() >= 181_500,
+            "clock should keep advancing during a long seek, got {}",
+            c.est()
+        );
+        // The target is still tracked, so the landing report settles there.
         c.note(180_100, true, false, 240_000);
         assert!(c.est() >= 180_050);
     }
@@ -3034,9 +3045,9 @@ pub(crate) mod tests {
         c.on_track_change(5_000, 240_000, true);
         c.mark_seek(180_000);
         c.confirm_seek();
-        // Still pinned while the reports catch up.
+        // Still ignoring the old region while the reports catch up.
         c.note(5_100, true, false, 240_000);
-        assert!((c.est() as i64 - 180_000).abs() < 50);
+        assert!(c.est() >= 180_000);
         // Grace elapsed (the seek was a no-op): trust the real position.
         c.seek_confirm_at = Some(Instant::now() - SEEK_SETTLE_GRACE - Duration::from_millis(10));
         c.note(5_200, true, false, 240_000);
