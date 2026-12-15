@@ -1743,6 +1743,7 @@ impl SonoraApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_im_meta(
         &mut self,
         ui: &mut egui::Ui,

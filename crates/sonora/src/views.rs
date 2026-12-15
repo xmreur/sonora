@@ -1879,13 +1879,17 @@ impl SonoraApp {
                                 continue;
                             }
                             ui.horizontal(|ui| {
-                                for i in row_start..row_end {
-                                    let card = self.playlist_card_with_cover(ui, &shown[i], 300);
+                                for (i, p) in shown
+                                    .iter()
+                                    .enumerate()
+                                    .skip(row_start)
+                                    .take(row_end - row_start)
+                                {
+                                    let card = self.playlist_card_with_cover(ui, p, 300);
                                     let resp = widgets::card(ui, width, &card);
                                     if resp.clicked() {
                                         clicked = Some(i);
                                     }
-                                    let p = &shown[i];
                                     let editable =
                                         p.id.starts_with("p.") && p.can_edit != Some(false);
                                     resp.context_menu(|ui| {

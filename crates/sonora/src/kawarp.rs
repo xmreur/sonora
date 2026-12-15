@@ -919,6 +919,7 @@ impl Gfx {
     /// rect on entry; our FBO passes clobber it, so the screen pass
     /// restores it from `info`. Blend, scissor and program state are
     /// restored by egui's `prepare_painting` right after the callback.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render(
         &mut self,
         gl: &glow::Context,
