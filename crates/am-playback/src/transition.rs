@@ -3335,12 +3335,9 @@ mod tests {
                 vec![level; 400],
             )
         };
-        let mut first = TransitionSource::passthrough(mk(0.5), fade.clone());
+        let first = TransitionSource::passthrough(mk(0.5), fade.clone());
         fade.arm_fade_out_with_echo(EnvelopeKind::Linear, 1_000, 0);
-        let mut got = Vec::new();
-        while let Some(s) = first.next() {
-            got.push(s);
-        }
+        let got: Vec<f32> = first.collect();
         assert_eq!(got.len(), 400);
         let mut second = TransitionSource::passthrough(mk(0.5), fade);
         let sample = second.next().unwrap();
