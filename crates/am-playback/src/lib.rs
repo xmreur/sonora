@@ -13,5 +13,5 @@ pub mod widevine;
 pub use error::{PlaybackError, Result};
 pub use transition::{
     process_rss_mb, rss_under_budget, LoopSpec, LoopTarget, TransitionConfig, TransitionMode,
-    TransitionPlan, RSS_GUARD_MB,
+    TransitionPlan, MIX_META_SWITCH, RSS_GUARD_MB,
 };

@@ -707,8 +707,8 @@ impl LyricsUi {
     }
 
     /// End timestamp (in ms) of the last timed lyric line for `track_id`, if
-    /// synced lyrics are loaded. Used by SmartMix to start transitioning on the
-    /// downbeat right after the final lyric finishes.
+    /// synced lyrics are loaded. SmartMix uses it only to delay the incoming
+    /// vocal; it does not move the mix exit.
     pub fn last_lyric_end_ms(&self, track_id: &str) -> Option<u64> {
         let lyrics = if self.engine.track_id.as_deref() == Some(track_id) {
             Some(&self.engine.lyrics)

@@ -659,10 +659,34 @@ pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Apple Music AutoMix-style glowing "Mixing" progress bar with an animated
-/// traveling shimmer highlight.
-pub fn paint_mixing_bar(painter: &Painter, rect: Rect, progress: f32, time_s: f64) {
-    let p = progress.clamp(0.0, 1.0);
+/// Incoming artwork opacity during a mix. Outgoing is `1 - mix_art_in`.
+/// Straight dissolve: the old cover is still mostly up when the title flips.
+pub fn mix_art_in(p: f32) -> f32 {
+    smoothstep(0.18, 0.78, p)
+}
+
+/// Outgoing title opacity. Incoming opacity is `mix_title_in`.
+pub fn mix_title_out(p: f32) -> f32 {
+    1.0 - smoothstep(0.14, 0.24, p)
+}
+
+pub fn mix_title_in(p: f32) -> f32 {
+    // Starts before MIX_META_SWITCH so the new title leads at the flip
+    // while mix_art_in is still under 0.2. A 0.22 start leaves the old title ahead.
+    smoothstep(0.18, 0.30, p)
+}
+
+/// Lyrics fade out with the outgoing title and back in with the incoming one.
+pub fn mix_lyrics_alpha(p: f32) -> f32 {
+    if p < shell::MIX_META_SWITCH {
+        1.0 - smoothstep(0.14, shell::MIX_META_SWITCH, p)
+    } else {
+        smoothstep(shell::MIX_META_SWITCH, 0.34, p)
+    }
+}
+
+/// Full-width "Mixing" track. The bead travels; width does not encode mix progress.
+pub fn paint_mixing_bar(painter: &Painter, rect: Rect, time_s: f64) {
     let track_h = 5.0;
     let cy = rect.center().y;
     let bar = Rect::from_min_max(
@@ -670,12 +694,8 @@ pub fn paint_mixing_bar(painter: &Painter, rect: Rect, progress: f32, time_s: f6
         pos2(rect.right(), cy + track_h * 0.5),
     );
     let r = CornerRadius::from(track_h * 0.5);
-    painter.rect_filled(bar, r, Color32::from_white_alpha(28));
-
-    let fill_w = (bar.width() * p).max(track_h);
-    let fill = Rect::from_min_size(bar.left_top(), egui::vec2(fill_w.min(bar.width()), track_h));
     let pulse = (((time_s * 3.6).sin() * 0.12) + 0.88) as f32;
-    painter.rect_filled(fill, r, c::ACCENT2.gamma_multiply(pulse));
+    painter.rect_filled(bar, r, Color32::from_white_alpha((28.0 * pulse) as u8));
 
     let wave = ((time_s * 0.95) % 1.0) as f32;
     let bead_w = (bar.width() * 0.22).clamp(24.0, 72.0);
@@ -920,5 +940,28 @@ mod tests {
     fn sub_widths_give_the_short_name_its_full_width() {
         assert_eq!(sub_widths(10.0, 10.0, 80.0, 40.0), (10.0, 20.0));
         assert_eq!(sub_widths(0.0, 10.0, 80.0, 40.0), (0.0, 40.0));
+    }
+
+    #[test]
+    fn mix_choreography() {
+        let art = super::mix_art_in;
+        let tout = super::mix_title_out;
+        let tin = super::mix_title_in;
+        let ly = super::mix_lyrics_alpha;
+        assert!(art(0.10) < 0.05);
+        assert!(tout(0.10) > 0.9);
+        assert!(tin(0.10) < 0.05);
+        assert!(art(0.22) < 0.20);
+        assert!(
+            tin(0.22) > tout(0.22),
+            "title flips while the old cover is still up"
+        );
+        let mid = art(0.50);
+        assert!((0.35..=0.65).contains(&mid), "art at halfway={mid}");
+        assert!(art(0.90) > 0.95);
+        assert!(tin(0.90) > 0.95);
+        assert!(ly(0.10) > 0.9);
+        assert!(ly(0.22) < 0.15);
+        assert!(ly(0.34) > 0.9);
     }
 }

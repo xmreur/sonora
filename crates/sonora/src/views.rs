@@ -5295,7 +5295,7 @@ impl SonoraApp {
                 ui,
                 &mut self.settings.transition.allow_looping,
                 "Allow DJ beat looping",
-                "Seamlessly loop a 1–2 bar groove on abrupt outros or early-vocal intros so vocals never clash.",
+                "If a song ends with under two bars of beat, loop one clean bar so the mix still lands on a downbeat.",
             );
         }
         settings_toggle(

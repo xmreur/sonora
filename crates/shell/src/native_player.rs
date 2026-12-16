@@ -833,6 +833,36 @@ impl NativePlayer {
         g.as_ref()?.current_pcm_info()
     }
 
+    /// PCM the mix scanner can read. May be a temp tail snapshot; drop it
+    /// after the scan so the file does not linger in `/tmp`.
+    pub fn analysis_pcm(&self) -> Option<am_playback::audio::AnalysisPcm> {
+        let inner = self.inner.as_ref()?;
+        let g = inner.engine.lock().ok()?;
+        g.as_ref()?.analysis_pcm()
+    }
+
+    pub fn decoded_span_ms(&self) -> u64 {
+        let Some(inner) = self.inner.as_ref() else {
+            return 0;
+        };
+        let Ok(g) = inner.engine.lock() else {
+            return 0;
+        };
+        g.as_ref().map(|e| e.decoded_span_ms()).unwrap_or(0)
+    }
+
+    /// Decoded audio has reached the end of the track. The catalog duration
+    /// can still run past those samples.
+    pub fn playback_complete(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return false;
+        };
+        let Ok(g) = inner.engine.lock() else {
+            return false;
+        };
+        g.as_ref().map(|e| e.playback_complete()).unwrap_or(false)
+    }
+
     /// Whether the live audio source has already been consumed.
     pub fn source_spent(&self) -> bool {
         let Some(inner) = self.inner.as_ref() else {
@@ -1154,10 +1184,10 @@ impl NativePlayer {
             .or_else(|| self.engine_error())
             .unwrap_or_default();
 
-        // During an active mix, keep outgoing metadata leading until the midpoint
-        // bass-swap downbeat (`p >= 0.50`), then switch active metadata to incoming.
+        // During an active mix, keep outgoing metadata until the title flips
+        // (`p >= MIX_META_SWITCH`), then switch active metadata to incoming.
         let active_meta = match (&mix_pair, status.mix_progress) {
-            (Some(pair), Some(p)) if p < 0.50 => pair.from_meta.clone(),
+            (Some(pair), Some(p)) if p < am_playback::MIX_META_SWITCH => pair.from_meta.clone(),
             (Some(pair), Some(_)) => pair.to_meta.clone(),
             _ => meta,
         };

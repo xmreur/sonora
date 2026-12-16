@@ -1137,7 +1137,7 @@ impl SonoraApp {
         // and lock Kawarp's shader blend directly to `mix_vis.progress` (0..1)
         // so the dynamic background morphs smoothly across the full mix!
         let target_art = if self.player.mix_vis.active {
-            kawarp::set_mix_override(Some(self.player.mix_vis.progress));
+            kawarp::set_mix_override(Some(widgets::mix_art_in(self.player.mix_vis.progress)));
             self.player.mix_vis.to_art.as_deref().or(art)
         } else {
             kawarp::set_mix_override(None);
@@ -1344,8 +1344,8 @@ impl SonoraApp {
         let t_cover = Instant::now();
         if cover_shown {
             if self.player.mix_vis.active && mix <= 0.001 {
-                // Apple Music AutoMix fullscreen cover cross-dissolve + gentle depth glide.
-                let blend = widgets::smoothstep(0.30, 0.70, self.player.mix_vis.progress);
+                // Straight dissolve. The old cover is still mostly up at the title flip.
+                let blend = widgets::mix_art_in(self.player.mix_vis.progress);
                 let ctx = ui.ctx().clone();
                 let from_tex = self
                     .player
@@ -1361,20 +1361,10 @@ impl SonoraApp {
                     .as_deref()
                     .and_then(|u| self.covers.get(&ctx, &self.backend, u, 600));
                 if let Some(tex) = &from_tex {
-                    let s = 1.0 - 0.04 * blend;
-                    let r = Rect::from_center_size(
-                        cover_rect.center() + vec2(-cover_rect.width() * 0.04 * blend, 0.0),
-                        cover_rect.size() * s,
-                    );
-                    widgets::paint_cover_alpha(ui.painter(), r, tex, 20.0, 1.0 - blend);
+                    widgets::paint_cover_alpha(ui.painter(), cover_rect, tex, 20.0, 1.0 - blend);
                 }
                 if let Some(tex) = &to_tex {
-                    let s = 1.04 - 0.04 * blend;
-                    let r = Rect::from_center_size(
-                        cover_rect.center() + vec2(cover_rect.width() * 0.04 * (1.0 - blend), 0.0),
-                        cover_rect.size() * s,
-                    );
-                    widgets::paint_cover_alpha(ui.painter(), r, tex, 20.0, blend);
+                    widgets::paint_cover_alpha(ui.painter(), cover_rect, tex, 20.0, blend);
                 }
             } else if let Some(tex) = motion_front {
                 crate::widgets::paint_cover(ui.painter(), cover_rect, &tex, 20.0);
@@ -1433,34 +1423,31 @@ impl SonoraApp {
         self.fs.scrim_ms = lerp(self.fs.scrim_ms, elapsed_ms(t), 0.1);
 
         let t = Instant::now();
-        let (im_title, im_artist, im_album, im_meta_alpha, im_slide_y) =
-            if self.player.mix_vis.active {
-                let p = self.player.mix_vis.progress;
-                if p < 0.50 {
-                    let fade = 1.0 - widgets::smoothstep(0.40, 0.50, p);
-                    (
-                        self.player.mix_vis.from_title.clone(),
-                        self.player.mix_vis.from_artist.clone(),
-                        self.player.mix_vis.from_album.clone(),
-                        fade,
-                        -6.0 * (1.0 - fade),
-                    )
-                } else {
-                    let fade = widgets::smoothstep(0.50, 0.62, p);
-                    (
-                        self.player.mix_vis.to_title.clone(),
-                        self.player.mix_vis.to_artist.clone(),
-                        self.player.mix_vis.to_album.clone(),
-                        fade,
-                        6.0 * (1.0 - fade),
-                    )
-                }
+        let (im_title, im_artist, im_album, im_meta_alpha) = if self.player.mix_vis.active {
+            let p = self.player.mix_vis.progress;
+            let out_a = widgets::mix_title_out(p);
+            let in_a = widgets::mix_title_in(p);
+            if out_a >= in_a {
+                (
+                    self.player.mix_vis.from_title.clone(),
+                    self.player.mix_vis.from_artist.clone(),
+                    self.player.mix_vis.from_album.clone(),
+                    out_a,
+                )
             } else {
-                (title, artist, album, 1.0, 0.0)
-            };
+                (
+                    self.player.mix_vis.to_title.clone(),
+                    self.player.mix_vis.to_artist.clone(),
+                    self.player.mix_vis.to_album.clone(),
+                    in_a,
+                )
+            }
+        } else {
+            (title, artist, album, 1.0)
+        };
         self.render_im_meta(
             ui,
-            meta_rect.translate(vec2(0.0, im_slide_y)),
+            meta_rect,
             mix,
             &im_title,
             &im_artist,
@@ -1472,12 +1459,7 @@ impl SonoraApp {
         let t = Instant::now();
         if show_lyrics {
             let lyrics_alpha = if self.player.mix_vis.active {
-                let p = self.player.mix_vis.progress;
-                if p < 0.50 {
-                    1.0 - widgets::smoothstep(0.05, 0.42, p)
-                } else {
-                    widgets::smoothstep(0.58, 0.92, p)
-                }
+                widgets::mix_lyrics_alpha(self.player.mix_vis.progress)
             } else {
                 1.0
             };
@@ -1912,20 +1894,15 @@ impl SonoraApp {
         // Position / seek / duration (or animated Apple Music "Mixing" bar).
         ui.add_space(12.0);
         if self.player.mix_vis.active {
-            ui.label(
-                RichText::new("Mixing")
-                    .size(12.0)
-                    .strong()
-                    .color(c::ACCENT2),
-            );
+            ui.label(RichText::new("Mixing").size(12.0).strong().color(c::TEXT));
             let seek_w = (ui.available_width() - 200.0).max(120.0);
             let (bar_rect, _) = ui.allocate_exact_size(vec2(seek_w, 16.0), Sense::hover());
             let t = ui.input(|i| i.time);
-            widgets::paint_mixing_bar(ui.painter(), bar_rect, self.player.mix_vis.progress, t);
+            widgets::paint_mixing_bar(ui.painter(), bar_rect, t);
             ui.label(
-                RichText::new(widgets::fmt_time(dur_ms))
+                RichText::new(widgets::fmt_time(0))
                     .size(12.0)
-                    .color(c::DIM)
+                    .color(egui::Color32::TRANSPARENT)
                     .monospace(),
             );
         } else {
