@@ -692,12 +692,31 @@ impl ProgState {
     /// Drop PCM the mixer has finished, once either the part file or the
     /// disk-backed `FileDecoder` (`drop_played`) can serve a later backward
     /// seek. The playing chunklet and anything still queued stay.
+    ///
+    /// A part path is not proof the bytes were written. Streaming playback
+    /// keeps appending chunklets after the file stalls; dropping those
+    /// throws away the outro the mix scanner has to read.
     fn release_played(&mut self, remaining: usize) {
         if (self.part.is_none() && !self.drop_played) || self.chunks.is_empty() {
             return;
         }
+        // `None` means "no length to compare" (missing file, or a source
+        // that seeks the original audio). Only a short file holds chunks back.
+        let covered = if self.drop_played {
+            None
+        } else {
+            self.part
+                .as_ref()
+                .and_then(|part| crate::pcm_cache::frames_on_disk(&part.path, part.channels))
+        };
         let live = self.live_index(remaining);
         while self.dropped < live && !self.chunks.is_empty() {
+            if let Some(covered) = covered {
+                let end = self.cum_frames.get(self.dropped).copied().unwrap_or(0);
+                if end > covered {
+                    break;
+                }
+            }
             self.chunks.remove(0);
             self.dropped += 1;
         }
@@ -1295,8 +1314,8 @@ impl EngineState {
     }
 
     /// Reclaim the outgoing deck once its fade-out finishes, and promote
-    /// `staged_next` to `current` at the midpoint bass-swap downbeat (`p >= 0.50`)
-    /// or upon `HANDOFF_COMPLETED` so UI track focus flips right on the musical drop.
+    /// `staged_next` to `current` when the title flips (`p >= MIX_META_SWITCH`)
+    /// or upon `HANDOFF_COMPLETED`.
     fn reap_and_promote(&mut self) -> bool {
         let mut trimmed = false;
         if let Some(deadline) = self.outgoing_deadline {
@@ -1311,7 +1330,8 @@ impl EngineState {
             let hs = mix.state();
             let mp = mix.mix_progress();
             let should_promote = hs == crate::transition::HANDOFF_COMPLETED
-                || (hs == crate::transition::HANDOFF_OVERLAPPING && mp.is_some_and(|p| p >= 0.50));
+                || (hs == crate::transition::HANDOFF_OVERLAPPING
+                    && mp.is_some_and(|p| p >= crate::transition::MIX_META_SWITCH));
             if should_promote {
                 if let Some(next) = self.staged_next.take() {
                     self.current = Some(Current::File {
@@ -1326,6 +1346,7 @@ impl EngineState {
                         queued_at: Instant::now(),
                         energy: EnergyWin::default(),
                     });
+                    pin_pcm(&self.current);
                 }
             }
             if hs == crate::transition::HANDOFF_COMPLETED {
@@ -1336,6 +1357,121 @@ impl EngineState {
         }
         trimmed
     }
+}
+
+/// Pin the PCM file for whatever is current so a later `evict_old` (prefetch
+/// of the next track, cache cap 8) cannot unlink it out from under the mixer
+/// or the SmartMix scanner.
+fn pin_pcm(current: &Option<Current>) {
+    match current.as_ref() {
+        Some(Current::File { id, .. }) => crate::pcm_cache::pin([id.as_str()]),
+        Some(Current::Prog(p)) => crate::pcm_cache::pin([p.id.as_str()]),
+        None => crate::pcm_cache::pin(std::iter::empty::<&str>()),
+    }
+}
+
+/// PCM the SmartMix scanner can actually read.
+///
+/// `temporary` files are live-tail snapshots. They are not cache entries and
+/// are deleted when this value is dropped — including when the scan task fails.
+pub struct AnalysisPcm {
+    pub path: PathBuf,
+    pub meta: crate::pcm_cache::PcmMeta,
+    /// Song-timeline milliseconds of frame 0. Zero when `path` is the track
+    /// from the start. A live tail snapshot is the ending only, so bar times
+    /// from that file have to be shifted by this before they schedule a mix.
+    pub origin_ms: u64,
+    temporary: bool,
+}
+
+impl Drop for AnalysisPcm {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn tail_snapshot_path(id: &str) -> PathBuf {
+    let safe: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(48)
+        .collect();
+    std::env::temp_dir().join(format!("sonora-mix-{safe}-{}.pcm", std::process::id()))
+}
+
+/// Last ~50 s of retained chunklets. That is the outro when the part file
+/// stopped growing: `release_played` keeps every chunk the file does not hold.
+fn snapshot_tail(p: &ProgState) -> Option<(String, u32, u16, u64, Vec<i16>)> {
+    let first = p.chunks.first()?;
+    let rate = first.rate.max(1);
+    let channels = first.channels.max(1);
+    if p.chunks
+        .iter()
+        .any(|c| c.rate.max(1) != rate || c.channels.max(1) != channels)
+    {
+        return None;
+    }
+    let decoded = p.cum_frames.last().copied().unwrap_or(0);
+    let want_from = decoded.saturating_sub(u64::from(rate) * 50);
+    let mut start = 0usize;
+    for (i, _) in p.chunks.iter().enumerate() {
+        let end = p.cum_frames.get(p.dropped + i).copied().unwrap_or(0);
+        if end > want_from {
+            start = i;
+            break;
+        }
+    }
+    let orig = p.dropped + start;
+    let mut pcm = Vec::new();
+    for chunk in &p.chunks[start..] {
+        pcm.extend_from_slice(&chunk.pcm);
+    }
+    let frames = (pcm.len() / usize::from(channels)) as u64;
+    if frames < u64::from(rate) * 6 {
+        return None;
+    }
+    // `cum_frames` restarts at 0 after a seek. `cum_ms` stays on the song
+    // clock the playhead uses. Labeling that tail as file-local time put
+    // the mix at 1:05 of a 3:42 track.
+    let origin_ms = if orig == 0 {
+        p.origin_ms
+    } else {
+        p.cum_ms.get(orig - 1).copied().unwrap_or(p.origin_ms)
+    };
+    Some((p.id.clone(), rate, channels, origin_ms, pcm))
+}
+
+fn prog_file_analysis(p: &ProgState) -> Option<AnalysisPcm> {
+    if let Some(meta) = crate::pcm_cache::probe(&p.id) {
+        return Some(AnalysisPcm {
+            path: crate::pcm_cache::final_path(&p.id),
+            meta,
+            origin_ms: 0,
+            temporary: false,
+        });
+    }
+    let part = p.part.as_ref()?;
+    let on_disk = crate::pcm_cache::frames_on_disk(&part.path, part.channels)?;
+    let decoded = p.cum_frames.last().copied().unwrap_or(0);
+    let rate = part.rate.max(1);
+    // Within a second of the decoded frontier, the file has the outro.
+    if decoded == 0 || on_disk + u64::from(rate) < decoded || on_disk < u64::from(rate) * 6 {
+        return None;
+    }
+    let frames = on_disk.min(decoded);
+    Some(AnalysisPcm {
+        path: part.path.clone(),
+        meta: crate::pcm_cache::PcmMeta {
+            rate: part.rate,
+            channels: part.channels,
+            frames,
+            duration_ms: frames * 1000 / u64::from(rate),
+        },
+        origin_ms: 0,
+        temporary: false,
+    })
 }
 
 pub struct NativeEngine {
@@ -1459,6 +1595,7 @@ impl NativeEngine {
             queued_at: Instant::now(),
             energy: EnergyWin::default(),
         });
+        pin_pcm(&st.current);
         drop(st);
         trim_allocator();
         Ok(meta.duration_ms)
@@ -1505,6 +1642,7 @@ impl NativeEngine {
         // Stop any older outgoing deck before rotating primary -> outgoing.
         st.stop_outgoing();
         if !st.primary.empty() && plan.out_curve != crate::transition::EnvelopeKind::None {
+            st.primary_fade.set_mid_open(plan.in_mid_open);
             st.primary_fade
                 .arm_fade_out_with_echo(plan.out_curve, plan.out_ms, plan.out_echo_ms);
             let EngineState {
@@ -1537,6 +1675,7 @@ impl NativeEngine {
             queued_at: Instant::now(),
             energy: EnergyWin::default(),
         });
+        pin_pcm(&st.current);
         drop(st);
         Ok(meta.duration_ms)
     }
@@ -1657,6 +1796,7 @@ impl NativeEngine {
                 st.primary.stop();
             }
             st.current = None;
+            pin_pcm(&st.current);
         }
     }
 
@@ -1668,6 +1808,7 @@ impl NativeEngine {
             st.stop_outgoing();
             st.primary.stop();
             st.current = None;
+            pin_pcm(&st.current);
         }
         trim_allocator();
     }
@@ -1721,6 +1862,7 @@ impl NativeEngine {
             origin_ms: 0,
             seek_pos: Some((0, 0, Instant::now())),
         }));
+        pin_pcm(&st.current);
         drop(st);
         trim_allocator();
         Ok(())
@@ -2021,6 +2163,82 @@ impl NativeEngine {
         }
     }
 
+    /// PCM for phrase analysis. A finished cache file or a part file that
+    /// actually contains the decoded tail is used as-is. A part file that
+    /// stalled while playback continued is not the outro — the scanner would
+    /// read past EOF, get nothing, and schedule a 4 s fade at the metadata
+    /// end, after the mixer has already run out of samples. The retained
+    /// chunklets are the audio still in the song, so those are written to a
+    /// temp file and analyzed instead.
+    pub fn analysis_pcm(&self) -> Option<AnalysisPcm> {
+        enum Ready {
+            File(AnalysisPcm),
+            Tail(String, u32, u16, u64, Vec<i16>),
+        }
+        let ready = {
+            let st = self.state.lock().ok()?;
+            match st.current.as_ref()? {
+                Current::File {
+                    path,
+                    rate,
+                    channels,
+                    frames,
+                    duration_ms,
+                    ..
+                } => Ready::File(AnalysisPcm {
+                    path: path.clone(),
+                    meta: crate::pcm_cache::PcmMeta {
+                        rate: *rate,
+                        channels: *channels,
+                        frames: *frames,
+                        duration_ms: *duration_ms,
+                    },
+                    origin_ms: 0,
+                    temporary: false,
+                }),
+                Current::Prog(p) => {
+                    if let Some(ready) = prog_file_analysis(p) {
+                        Ready::File(ready)
+                    } else {
+                        let (id, rate, channels, origin_ms, pcm) = snapshot_tail(p)?;
+                        Ready::Tail(id, rate, channels, origin_ms, pcm)
+                    }
+                }
+            }
+        };
+        match ready {
+            Ready::File(src) => Some(src),
+            Ready::Tail(id, rate, channels, origin_ms, pcm) => {
+                let path = tail_snapshot_path(&id);
+                let meta = crate::pcm_cache::write_pcm_file(&path, rate, channels, &pcm).ok()?;
+                eprintln!(
+                    "sonora native: smart mix scanning live tail ({origin_ms}ms + {}ms, part file has no outro)",
+                    meta.duration_ms
+                );
+                Some(AnalysisPcm {
+                    path,
+                    meta,
+                    origin_ms,
+                    temporary: true,
+                })
+            }
+        }
+    }
+
+    /// The decoded timeline has caught the end of the track. Metadata can
+    /// still be longer; a mix scheduled against that label never arrives.
+    pub fn playback_complete(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .map(|st| match st.current.as_ref() {
+                Some(Current::File { .. }) => true,
+                Some(Current::Prog(p)) => p.done,
+                None => false,
+            })
+            .unwrap_or(false)
+    }
+
     /// Stream-decode a local or downloaded audio file straight into `pcm_cache`
     /// without buffering the file in RAM. Returns the decoded duration in ms.
     pub fn prime_audio_file(track_id: String, path: &std::path::Path) -> Result<u64> {
@@ -2202,6 +2420,7 @@ impl NativeEngine {
         st.primary.stop();
         st.mix = None;
         st.current = None;
+        pin_pcm(&st.current);
         drop(st);
         trim_allocator();
         Ok(())
@@ -2397,8 +2616,8 @@ impl NativeEngine {
                 (el / total.max(1) as f32).clamp(0.0, 1.0)
             })
         });
-        // While `staged_next` is still waiting for the midpoint (0.0..0.50), keep
-        // reporting Track A's frame; once promoted (>= 0.50), report Track B's frame!
+        // While `staged_next` is still waiting for the title flip (`p < MIX_META_SWITCH`),
+        // keep reporting Track A's frame; once promoted, report Track B's frame.
         let mix_frame = st.mix.as_ref().map(|m| {
             if m.state() == crate::transition::HANDOFF_OVERLAPPING && st.staged_next.is_none() {
                 m.incoming_frame.load(Ordering::Relaxed)
@@ -2689,6 +2908,93 @@ mod tests {
         assert_eq!(prog.dropped, 4);
         assert_eq!(prog.chunks.len(), 1);
         assert_eq!(prog.chunks[0].pcm[0], 5);
+    }
+
+    #[test]
+    fn release_played_keeps_chunks_the_part_file_does_not_hold() {
+        let path = std::env::temp_dir().join(format!(
+            "sonora-release-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        // Header plus 2 mono frames. Anything past frame 2 is not on disk.
+        std::fs::write(&path, vec![0u8; 32 + 4]).unwrap();
+        let chunk = |n: i16| {
+            std::sync::Arc::new(Decoded {
+                pcm: vec![n; 8],
+                rate: 8_000,
+                channels: 1,
+                duration_ms: 1,
+            })
+        };
+        let mut prog = ProgState {
+            id: "t".into(),
+            gen: 1,
+            chunks: vec![chunk(1), chunk(2), chunk(3), chunk(4)],
+            dropped: 0,
+            energies: vec![0.0; 4],
+            cum_ms: vec![1, 2, 3, 4],
+            cum_frames: vec![2, 4, 6, 8],
+            part: Some(PartPlay {
+                path: path.clone(),
+                rate: 8_000,
+                channels: 1,
+            }),
+            drop_played: false,
+            gap: None,
+            base: 0,
+            appended: 4,
+            total_ms: 4,
+            done: false,
+            origin_ms: 0,
+            seek_pos: None,
+        };
+        // One source still queued. Chunk 0 ends at the file's last frame and
+        // can go. Chunk 1 ends past the file, so the outro stays in RAM.
+        prog.release_played(1);
+        assert_eq!(prog.dropped, 1);
+        assert_eq!(prog.chunks.len(), 3);
+        assert_eq!(prog.chunks[0].pcm[0], 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snapshot_tail_uses_the_song_clock_after_a_seek() {
+        let rate = 1_000u32;
+        let chunk = |n: i16| {
+            std::sync::Arc::new(Decoded {
+                pcm: vec![n; 8_000],
+                rate,
+                channels: 1,
+                duration_ms: 8_000,
+            })
+        };
+        // Seek landed at 180s. Frame counters restarted; `cum_ms` did not.
+        // The retained tail is the second and third chunks.
+        let prog = ProgState {
+            id: "t".into(),
+            gen: 1,
+            chunks: vec![chunk(2), chunk(3)],
+            dropped: 1,
+            energies: vec![0.0; 3],
+            cum_ms: vec![188_000, 196_000, 204_000],
+            cum_frames: vec![8_000, 16_000, 24_000],
+            part: None,
+            drop_played: false,
+            gap: None,
+            base: 1,
+            appended: 2,
+            total_ms: 222_000,
+            done: false,
+            origin_ms: 180_000,
+            seek_pos: None,
+        };
+        let (_id, _rate, _ch, origin_ms, pcm) = snapshot_tail(&prog).expect("tail");
+        assert_eq!(origin_ms, 188_000, "file-local frames would label this 8s");
+        assert_eq!(pcm.len(), 16_000);
     }
 
     #[test]

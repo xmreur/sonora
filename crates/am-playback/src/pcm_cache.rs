@@ -110,6 +110,53 @@ fn payload_len(meta: &PcmMeta) -> u64 {
     HEADER_LEN as u64 + meta.frames * meta.channels.max(1) as u64 * 2
 }
 
+/// Interleaved frames actually present after the header.
+/// `None` when the path cannot be stated. A header-only file is `Some(0)`.
+/// Does not trust the header's frame count — a growing part file leaves that
+/// zero until `finish`, and a short part must not be treated as a full song.
+pub fn frames_on_disk(path: &std::path::Path, channels: u16) -> Option<u64> {
+    let len = std::fs::metadata(path).ok()?.len();
+    let payload = len.saturating_sub(HEADER_LEN as u64);
+    let frame_bytes = u64::from(channels.max(1)) * 2;
+    Some(payload / frame_bytes)
+}
+
+/// Write a complete PCM entry (real header + interleaved s16) to `path`.
+/// Used for a one-shot analysis snapshot, not the playback cache.
+pub fn write_pcm_file(
+    path: &std::path::Path,
+    rate: u32,
+    channels: u16,
+    pcm: &[i16],
+) -> Result<PcmMeta> {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    let ch = usize::from(channels.max(1));
+    if ch == 0 || !pcm.len().is_multiple_of(ch) {
+        return Err(PlaybackError::Audio("pcm cache: ragged snapshot".into()));
+    }
+    let frames = (pcm.len() / ch) as u64;
+    let meta = meta_from_parts(rate, channels, frames)?;
+    let mut file = std::fs::File::create(path)
+        .map_err(|e| PlaybackError::Audio(format!("pcm cache: snapshot create ({e})")))?;
+    let write = (|| -> std::io::Result<()> {
+        file.write_all(&encode_header(rate, channels, frames))?;
+        // SAFETY: i16 and u8 are plain data; the byte view borrows `pcm`
+        // for this write only, same endianness the reader expects.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm))
+        };
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(PlaybackError::Audio(format!("pcm cache: snapshot ({e})")));
+    }
+    Ok(meta)
+}
+
 /// Header plus a length check. Never reads the sample payload into RAM.
 /// A missing file is `None`. A file that exists but is not a valid complete
 /// entry is deleted, so the next decode rewrites it.
@@ -368,8 +415,38 @@ pub fn load(adam_id: &str) -> Result<Decoded> {
     })
 }
 
+/// Ids that eviction must not unlink. Playback pins the live track: caching
+/// the next song used to delete the file the mix scanner still had to open,
+/// and SmartMix then fell through to a 4 s fade from sample 0.
+static PINNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Replace the pin set. Empty clears it (stop / no current track).
+pub fn pin(ids: impl IntoIterator<Item = impl AsRef<str>>) {
+    let next: Vec<String> = ids
+        .into_iter()
+        .map(|s| s.as_ref().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut guard = match PINNED.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = next;
+}
+
+fn pinned_ids() -> Vec<String> {
+    match PINNED.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    }
+}
+
+fn is_kept(stem: &str, except: Option<&str>, pinned: &[String]) -> bool {
+    except.is_some_and(|id| id == stem) || pinned.iter().any(|id| id == stem)
+}
+
 /// Drop leftover `.part.*` files and enforce the entry cap (oldest mtime
-/// first, never the `except` id). Best-effort throughout.
+/// first, never the `except` id or a pinned id). Best-effort throughout.
 pub fn sweep() {
     let dir = dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -404,18 +481,17 @@ fn evict_old(except: Option<&str>) {
     }
     finals.sort_by_key(|a| a.0);
     let over = finals.len().saturating_sub(FILE_CACHE_SIZE);
+    let pinned = pinned_ids();
     let mut removed = 0usize;
     for (_, path, len) in finals {
         if removed >= over {
             break;
         }
-        if let Some(keep) = except {
-            if path
-                .file_stem()
-                .is_some_and(|s| s.to_string_lossy() == keep)
-            {
-                continue;
-            }
+        if path
+            .file_stem()
+            .is_some_and(|s| is_kept(&s.to_string_lossy(), except, &pinned))
+        {
+            continue;
         }
         if std::fs::remove_file(&path).is_ok() {
             removed += 1;
@@ -518,6 +594,26 @@ mod tests {
         let part = part_path(&id, 2);
         w.abort();
         assert!(!part.exists());
+    }
+
+    #[test]
+    fn frames_on_disk_counts_payload_not_the_header() {
+        let path = std::env::temp_dir().join(format!("sonora-frames-{}", std::process::id()));
+        // 32-byte header + 6 stereo frames (6 * 2 * 2 bytes).
+        std::fs::write(&path, vec![0u8; 32 + 24]).unwrap();
+        assert_eq!(frames_on_disk(&path, 2), Some(6));
+        assert_eq!(frames_on_disk(&path, 1), Some(12));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(frames_on_disk(&path, 2), None);
+    }
+
+    #[test]
+    fn pinned_track_is_kept_when_it_is_the_oldest() {
+        let pinned = vec!["playing".to_string()];
+        assert!(is_kept("playing", None, &pinned));
+        assert!(is_kept("incoming", Some("incoming"), &pinned));
+        assert!(!is_kept("oldest-other", Some("incoming"), &pinned));
+        assert!(is_kept("playing", Some("incoming"), &pinned));
     }
 
     #[test]

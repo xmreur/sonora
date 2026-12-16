@@ -2022,6 +2022,7 @@ pub async fn player_transition_next(
     config: am_playback::TransitionConfig,
     same_album: bool,
     last_lyric_end_ms: Option<u64>,
+    catalog_end_ms: u64,
 ) -> Result<PlayResult, String> {
     if config.mode == am_playback::TransitionMode::Off {
         return Err("transitions disabled".into());
@@ -2039,31 +2040,90 @@ pub async fn player_transition_next(
         return Err(native_player::SUPERSEDED_MSG.into());
     }
 
-    // 2. Analyze outgoing + incoming PCM files on a blocking thread.
-    let out_info = state.native.current_pcm_info();
-    let fallback_out_dur = start_status.duration_ms;
+    // 2. Scan the outro, not whatever the decoder has reached. A live tail
+    //    of the first minute (part file stalled, or the engine duration is
+    //    only the decoded frontier) schedules the blend there and cuts the
+    //    song. Catalog length and the last lyric are the song; wait until
+    //    decoded audio reaches them.
+    let song_end = catalog_end_ms
+        .max(start_status.duration_ms)
+        .max(last_lyric_end_ms.unwrap_or(0));
+    let mut nearest = start_status.position_ms;
+    let mut logged_wait = false;
+    let (decoded, complete) = loop {
+        if state.native.play_gen() != start_gen {
+            return Err(native_player::SUPERSEDED_MSG.into());
+        }
+        let live = state.native.live_engine_status();
+        if live.track_id.as_deref() != Some(outgoing_id.as_str()) {
+            return Err("outgoing track changed".into());
+        }
+        let decoded = state.native.decoded_span_ms();
+        let complete = state.native.playback_complete();
+        let stalled =
+            !live.playing && decoded > 0 && live.position_ms.saturating_add(1_500) >= decoded;
+        let lead = config.stage_lead_ms(same_album).saturating_add(8_000);
+        if nearest.saturating_add(lead) >= song_end
+            && live.position_ms.saturating_add(8_000) < nearest
+        {
+            return Err("sought back".into());
+        }
+        nearest = nearest.max(live.position_ms);
+        let outro_decoded =
+            song_end < 8_000 || complete || stalled || decoded.saturating_add(1_500) >= song_end;
+        if outro_decoded {
+            break (decoded, complete);
+        }
+        if !logged_wait {
+            eprintln!(
+                "sonora native: smart mix waiting for outro (decoded={decoded}ms, song={song_end}ms)"
+            );
+            logged_wait = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let outgoing_pcm = state.native.analysis_pcm();
+    // A finished track that is shorter than the catalog label ends where
+    // the samples end. Otherwise the label (or the lyric) is the song.
+    let horizon = if complete && decoded > 0 && decoded.saturating_add(2_000) < song_end {
+        decoded
+    } else {
+        song_end.max(decoded)
+    };
     let scan_id = resolved_id.clone();
-    let (pcm_meta, plan) = tokio::task::spawn_blocking(move || {
+    let (pcm_meta, mut plan) = tokio::task::spawn_blocking(move || {
         let in_meta =
             am_playback::pcm_cache::probe(&scan_id).ok_or_else(|| "pcm miss".to_string())?;
         let in_path = am_playback::pcm_cache::final_path(&scan_id);
-        let out_ref = out_info.as_ref().map(|(_, p, m)| (p.as_path(), m));
-        let plan = am_playback::TransitionPlan::build(
+        let origin_ms = outgoing_pcm.as_ref().map(|a| a.origin_ms).unwrap_or(0);
+        let out_ref = outgoing_pcm.as_ref().map(|a| (a.path.as_path(), &a.meta));
+        let plan = am_playback::TransitionPlan::build_at(
             config,
             same_album,
             out_ref,
             Some((in_path.as_path(), &in_meta)),
-            fallback_out_dur,
+            horizon,
             last_lyric_end_ms,
+            origin_ms,
         );
+        drop(outgoing_pcm);
         am_playback::audio::trim_allocator();
         Ok::<_, String>((in_meta, plan))
     })
     .await
     .map_err(|e| format!("transition scan task: {e}"))??;
+    let mix_end = plan.trigger_at_ms.saturating_add(u64::from(plan.out_ms));
+    if horizon > 8_000 && mix_end.saturating_add(8_000) < horizon {
+        let fire = horizon.saturating_sub(u64::from(plan.out_ms.max(400)));
+        eprintln!(
+            "sonora native: smart mix held to outro (trigger {}ms -> {fire}ms, song {horizon}ms)",
+            plan.trigger_at_ms
+        );
+        plan.trigger_at_ms = fire;
+    }
 
     eprintln!(
-        "sonora native: staged {:?} -> {} (trigger={}ms, drum_end={}ms, out={}ms, in={}ms, rate={:.3}, gain={:.2}, loop={:?}x{}, echo={}ms, bpm={:.1}->{:.1}, harmonic={}, lyric_end={:?}, rss={:?}MB)",
+        "sonora native: staged {:?} -> {} (trigger={}ms, drum_end={}ms, out={}ms, in={}ms, rate={:.3}, gain={:.2}, loop={:?}x{}, echo={}ms, bpm={:.1}->{:.1}, harmonic={}, curve={:?}, mid={:.2}, lyric_end={:?}, rss={:?}MB)",
         plan.effective_mode,
         resolved_id,
         plan.trigger_at_ms,
@@ -2078,6 +2138,8 @@ pub async fn player_transition_next(
         plan.bpm_out,
         plan.bpm_in,
         plan.harmonic_match,
+        plan.in_curve,
+        plan.in_mid_open,
         last_lyric_end_ms,
         am_playback::process_rss_mb(),
     );
@@ -2099,7 +2161,7 @@ pub async fn player_transition_next(
         .unwrap_or(false);
 
     if inline_staged {
-        // Wait for `MixSource` to cross `trigger_frame` and reach midpoint promotion (`p >= 0.50`).
+        // Wait for `MixSource` to cross `trigger_frame` and promote at `MIX_META_SWITCH`.
         loop {
             if state.native.play_gen() != start_gen {
                 state.native.cancel_staged_transition();
@@ -2140,6 +2202,9 @@ pub async fn player_transition_next(
     }
 
     // Fallback for `Prog` tracks / sample-rate changes: precision wait + dual-deck swap.
+    // Break while outgoing samples are still queued. Waiting until
+    // `source_spent` finds an empty mixer and the handoff hard-cuts.
+    let overlap_ms = u64::from(plan.out_ms.max(400));
     loop {
         if state.native.play_gen() != start_gen {
             return Err(native_player::SUPERSEDED_MSG.into());
@@ -2148,18 +2213,33 @@ pub async fn player_transition_next(
         if live.track_id.as_deref() != Some(outgoing_id.as_str()) {
             return Err("outgoing track changed".into());
         }
-        if state.native.source_spent() {
+        let decoded_end = state.native.decoded_span_ms();
+        let sample_end = if decoded_end > 0 {
+            decoded_end
+        } else {
+            live.duration_ms
+        };
+        let trigger_past_audio =
+            sample_end > 0 && plan.trigger_at_ms > sample_end.saturating_add(200);
+        let at_audio_end =
+            sample_end > 0 && live.position_ms.saturating_add(overlap_ms) >= sample_end;
+        if live.playing {
+            if live.position_ms.saturating_add(15) >= plan.trigger_at_ms
+                || (trigger_past_audio && at_audio_end)
+            {
+                break;
+            }
+            let stage_guard = config.stage_lead_ms(same_album).saturating_add(6_000);
+            if live.position_ms.saturating_add(stage_guard) < plan.trigger_at_ms {
+                return Err("sought back".into());
+            }
+        } else if state.native.source_spent() {
             break;
-        }
-        if !live.playing {
+        } else {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             continue;
         }
-        let stage_guard = config.stage_lead_ms(same_album).saturating_add(6_000);
-        if live.position_ms.saturating_add(stage_guard) < plan.trigger_at_ms {
-            return Err("sought back".into());
-        }
-        if live.position_ms.saturating_add(15) >= plan.trigger_at_ms {
+        if state.native.source_spent() {
             break;
         }
         let wait_ms = plan

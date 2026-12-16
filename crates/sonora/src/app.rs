@@ -2440,8 +2440,7 @@ impl SonoraApp {
                         )
                     });
                     if self.player.mix_vis.active {
-                        let p = self.player.mix_vis.progress;
-                        let blend = widgets::smoothstep(0.32, 0.68, p);
+                        let blend = widgets::mix_art_in(self.player.mix_vis.progress);
                         let from_tex = self
                             .player
                             .mix_vis
@@ -2456,20 +2455,16 @@ impl SonoraApp {
                             .as_deref()
                             .and_then(|u| self.covers.get(ui.ctx(), &self.backend, u, art_px));
                         if let Some(tex) = &from_tex {
-                            let s = 1.0 - 0.06 * blend;
-                            let r = egui::Rect::from_center_size(
-                                cover_rect.center(),
-                                cover_rect.size() * s,
+                            widgets::paint_cover_alpha(
+                                ui.painter(),
+                                cover_rect,
+                                tex,
+                                8.0,
+                                1.0 - blend,
                             );
-                            widgets::paint_cover_alpha(ui.painter(), r, tex, 8.0, 1.0 - blend);
                         }
                         if let Some(tex) = &to_tex {
-                            let s = 1.06 - 0.06 * blend;
-                            let r = egui::Rect::from_center_size(
-                                cover_rect.center(),
-                                cover_rect.size() * s,
-                            );
-                            widgets::paint_cover_alpha(ui.painter(), r, tex, 8.0, blend);
+                            widgets::paint_cover_alpha(ui.painter(), cover_rect, tex, 8.0, blend);
                         } else if from_tex.is_none() {
                             ui.painter().rect_filled(
                                 cover_rect,
@@ -2489,35 +2484,30 @@ impl SonoraApp {
                         icons::music_note(ui.painter(), cover_rect, c::DIM);
                     }
 
-                    // Smooth opacity & vertical micro-slide across the midpoint downbeat (0.42..0.58).
-                    let (title, artist, album, meta_alpha, meta_slide_y) =
-                        if self.player.mix_vis.active {
-                            let p = self.player.mix_vis.progress;
-                            if p < 0.50 {
-                                let fade = 1.0 - widgets::smoothstep(0.40, 0.50, p);
-                                let slide = -4.0 * (1.0 - fade);
-                                (
-                                    self.player.mix_vis.from_title.clone(),
-                                    self.player.mix_vis.from_artist.clone(),
-                                    self.player.mix_vis.from_album.clone(),
-                                    fade,
-                                    slide,
-                                )
-                            } else {
-                                let fade = widgets::smoothstep(0.50, 0.62, p);
-                                let slide = 4.0 * (1.0 - fade);
-                                (
-                                    self.player.mix_vis.to_title.clone(),
-                                    self.player.mix_vis.to_artist.clone(),
-                                    self.player.mix_vis.to_album.clone(),
-                                    fade,
-                                    slide,
-                                )
-                            }
+                    // Title flips in a short window; artwork dissolves on its own curve.
+                    let (title, artist, album, meta_alpha) = if self.player.mix_vis.active {
+                        let p = self.player.mix_vis.progress;
+                        let out_a = widgets::mix_title_out(p);
+                        let in_a = widgets::mix_title_in(p);
+                        if out_a >= in_a {
+                            (
+                                self.player.mix_vis.from_title.clone(),
+                                self.player.mix_vis.from_artist.clone(),
+                                self.player.mix_vis.from_album.clone(),
+                                out_a,
+                            )
                         } else {
-                            let (t, a, al) = self.now_meta();
-                            (t, a, al, 1.0, 0.0)
-                        };
+                            (
+                                self.player.mix_vis.to_title.clone(),
+                                self.player.mix_vis.to_artist.clone(),
+                                self.player.mix_vis.to_album.clone(),
+                                in_a,
+                            )
+                        }
+                    } else {
+                        let (t, a, al) = self.now_meta();
+                        (t, a, al, 1.0)
+                    };
                     let title = (!title.is_empty()).then_some(title);
                     let artist = (!artist.trim().is_empty()).then_some(artist);
                     let album = (!album.trim().is_empty()).then_some(album);
@@ -2530,7 +2520,7 @@ impl SonoraApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| match title {
                                 Some(t) => {
-                                    ui.add_space((4.0 + meta_slide_y).max(0.0));
+                                    ui.add_space(4.0);
                                     Self::marquee_line(
                                         ui,
                                         &t,
@@ -2601,12 +2591,7 @@ impl SonoraApp {
                     };
                     ui.horizontal(|ui| {
                         if self.player.mix_vis.active {
-                            ui.label(
-                                RichText::new("Mixing")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(c::ACCENT2),
-                            );
+                            ui.label(RichText::new("Mixing").size(12.0).strong().color(c::TEXT));
                             let time_w = 46.0;
                             let seek_w = (seek_rect.width()
                                 - time_w * 2.0
@@ -2615,16 +2600,12 @@ impl SonoraApp {
                             let (bar_rect, _) =
                                 ui.allocate_exact_size(vec2(seek_w, 16.0), Sense::hover());
                             let t = ui.input(|i| i.time);
-                            widgets::paint_mixing_bar(
-                                ui.painter(),
-                                bar_rect,
-                                self.player.mix_vis.progress,
-                                t,
-                            );
+                            widgets::paint_mixing_bar(ui.painter(), bar_rect, t);
+                            // Invisible duration keeps the bar from jumping when the mix ends.
                             ui.label(
-                                RichText::new(widgets::fmt_time(dur_ms))
+                                RichText::new(widgets::fmt_time(0))
                                     .size(12.0)
-                                    .color(c::DIM)
+                                    .color(egui::Color32::TRANSPARENT)
                                     .monospace(),
                             );
                         } else {

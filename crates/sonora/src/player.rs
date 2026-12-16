@@ -1361,7 +1361,9 @@ impl SonoraApp {
                 > COLLAPSE_DROP_MS;
         if collapsed {
             if let Some(cur) = self.current_id() {
-                if self.player.ended_handled.as_deref() != Some(cur.as_str()) {
+                if self.player.ended_handled.as_deref() != Some(cur.as_str())
+                    && !self.player.transition.busy()
+                {
                     self.player.ended_handled = Some(cur);
                     self.log_dbg("external skip at dead end → advancing");
                     self.on_track_end(ctx);
@@ -1389,7 +1391,9 @@ impl SonoraApp {
                 && !self.player.play.busy()
                 && self.current_id().as_deref() == tid.as_deref();
             let already = self.player.ended_handled.as_deref() == tid.as_deref() && tid.is_some();
-            if ended && !already {
+            // A running mix owns the handoff. Jumping here starts the next
+            // song at sample 0 and the overlap never plays.
+            if ended && !already && !self.player.transition.busy() {
                 self.player.ended_handled = tid.clone();
                 self.on_track_end(ctx);
             }
@@ -1723,7 +1727,6 @@ impl SonoraApp {
             || self.player.transition.busy()
             || self.player.awaiting.is_some()
             || self.player.seeking
-            || report.duration_ms < 5_000
         {
             return None;
         }
@@ -1757,12 +1760,23 @@ impl SonoraApp {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
         };
-        let remaining_ms = report.duration_ms.saturating_sub(report.position_ms);
+        // The engine duration is sometimes only the decoded frontier. The
+        // queue row is the catalog length; arming on the frontier cuts the
+        // song about a minute in.
+        let duration_ms = report.duration_ms.max(
+            self.current_entry()
+                .and_then(|e| e.duration_ms)
+                .unwrap_or(0),
+        );
+        if duration_ms < 5_000 {
+            return None;
+        }
+        let remaining_ms = duration_ms.saturating_sub(report.position_ms);
         let lead_ms = self
             .settings
             .transition
             .stage_lead_ms(same_album)
-            .min(report.duration_ms / 2);
+            .min(duration_ms / 2);
         if remaining_ms <= lead_ms {
             Some((next_idx, same_album))
         } else {
@@ -1787,8 +1801,7 @@ impl SonoraApp {
         if let Some(ref art) = next_entry.art {
             let _ = self.covers.get(ctx, &self.backend, art, 128);
         }
-        // Pass exact last-lyric finish time (when synced lyrics are loaded) so
-        // SmartMix targets the sweet-spot downbeat right after the final lyric.
+        // Last lyric end only delays the incoming vocal. It does not move the exit.
         let last_lyric_end_ms = report
             .track_id
             .as_deref()
@@ -1803,6 +1816,11 @@ impl SonoraApp {
             .collect();
         let config = self.settings.transition;
         let state = self.backend.state.clone();
+        let catalog_end_ms = report.duration_ms.max(
+            self.current_entry()
+                .and_then(|e| e.duration_ms)
+                .unwrap_or(0),
+        );
         let rx = self.backend.call(ctx, async move {
             shell::commands::player_transition_next(
                 &state,
@@ -1814,6 +1832,7 @@ impl SonoraApp {
                 config,
                 same_album,
                 last_lyric_end_ms,
+                catalog_end_ms,
             )
             .await
             .map(|r| {
@@ -4596,5 +4615,40 @@ pub(crate) mod tests {
         let legacy: crate::app::Settings = serde_json::from_str(r#"{"volume":75.0}"#).unwrap();
         assert_eq!(legacy.transition.mode, shell::TransitionMode::Off);
         assert!(!legacy.transition.fade_on_skip);
+    }
+
+    #[test]
+    fn smart_mix_does_not_arm_on_the_decode_frontier() {
+        let mut app = test_app();
+        let mut e1 = entry("t1", "This Is What You Came For", "Calvin Harris", 221_901);
+        e1.album = Some("Single A".into());
+        let mut e2 = entry("t2", "One Kiss", "Calvin Harris", 214_847);
+        e2.album = Some("Single B".into());
+        app.player.queue = vec![e1, e2];
+        app.player.index = Some(0);
+        app.settings.transition.mode = shell::TransitionMode::SmartMix;
+        app.settings.transition.preserve_album_flow = false;
+
+        // Engine duration is only the decoded frontier (~77s). The queue
+        // knows the song is 3:42. Position 0:50 must not arm.
+        let frontier = PlayerReport {
+            playing: true,
+            track_id: Some("t1".into()),
+            position_ms: 50_000,
+            duration_ms: 77_252,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        };
+        assert_eq!(app.should_trigger_transition(&frontier), None);
+
+        let outro = PlayerReport {
+            playing: true,
+            track_id: Some("t1".into()),
+            position_ms: 200_000,
+            duration_ms: 77_252,
+            engine_has_source: true,
+            ..PlayerReport::default()
+        };
+        assert_eq!(app.should_trigger_transition(&outro), Some((1, false)));
     }
 }

@@ -20,8 +20,8 @@ pub mod updater;
 pub use am_playback::audio::{trim_allocator, tune_allocator};
 pub use am_playback::transition::{
     process_rss_mb, rss_under_budget, LoopSpec, LoopTarget, TransitionConfig, TransitionMode,
-    TransitionPlan, DEFAULT_DURATION_MS, MAX_DURATION_MS, MIN_DURATION_MS, RSS_GUARD_MB,
-    SKIP_FADE_MS,
+    TransitionPlan, DEFAULT_DURATION_MS, MAX_DURATION_MS, MIN_DURATION_MS, MIX_META_SWITCH,
+    RSS_GUARD_MB, SKIP_FADE_MS,
 };
 pub use app_state::AppState;
 pub use discord::{DiscordManager, PresencePayload};
