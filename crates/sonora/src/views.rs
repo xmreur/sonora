@@ -661,7 +661,7 @@ fn with_alpha(color: Color32, alpha: u8) -> Color32 {
 const PLAYLIST_POLL: Duration = Duration::from_secs(15);
 /// "Add to playlist" should notice a playlist made on another device
 /// even when the list screen itself is not open.
-const PLAYLIST_MENU_MAX_AGE: Duration = Duration::from_secs(3);
+pub(crate) const PLAYLIST_MENU_MAX_AGE: Duration = Duration::from_secs(3);
 
 /// Loading / error + retry line for a data slot; `true` → render the data.
 fn slot_ready(
@@ -1686,7 +1686,12 @@ impl SonoraApp {
     /// `max_age`, or `restart` (screen just opened, or a local edit
     /// finished). A reload keeps the current list up until the new one
     /// arrives.
-    fn sync_library_playlists(&mut self, ctx: &egui::Context, max_age: Duration, restart: bool) {
+    pub(crate) fn sync_library_playlists(
+        &mut self,
+        ctx: &egui::Context,
+        max_age: Duration,
+        restart: bool,
+    ) {
         self.catalog.playlists.poll();
         if !self.catalog.playlists.wants_fetch(max_age, restart) {
             return;
@@ -1728,7 +1733,7 @@ impl SonoraApp {
         }
     }
 
-    fn playlist_menu_list(&mut self, ui: &mut Ui, mut on_pick: impl FnMut(String)) {
+    pub(crate) fn playlist_menu_list(&mut self, ui: &mut Ui, mut on_pick: impl FnMut(String)) {
         match self.catalog.playlists.value.as_ref() {
             Some(list) if list.is_empty() => {
                 ui.label("No playlists yet.");
@@ -4438,7 +4443,12 @@ impl SonoraApp {
         self.library.saved_ids.contains(id)
     }
 
-    fn enqueue_download(&mut self, ctx: &egui::Context, ids: Vec<String>, label: String) {
+    pub(crate) fn enqueue_download(
+        &mut self,
+        ctx: &egui::Context,
+        ids: Vec<String>,
+        label: String,
+    ) {
         if ids.is_empty() {
             self.set_status("Nothing to download.");
             return;
@@ -4449,7 +4459,7 @@ impl SonoraApp {
         });
     }
 
-    fn remove_download(&mut self, ctx: &egui::Context, id: String) {
+    pub(crate) fn remove_download(&mut self, ctx: &egui::Context, id: String) {
         let state = self.backend.state.clone();
         self.backend.fire_msg(ctx, "remove download", async move {
             shell::commands::remove_download(&state, id)

@@ -221,6 +221,41 @@ fn search_history_popup_lists_played_songs() {
 }
 
 #[test]
+fn search_history_row_context_menu_queues_song() {
+    let test = test_app();
+    let mut app = test.app;
+    app.view = View::Search;
+    app.search_history = vec![crate::store::SearchHistoryItem::Played {
+        id: "s1".into(),
+        title: "Nights".into(),
+        artist: "Frank Ocean".into(),
+        album: "Blonde".into(),
+        duration_ms: Some(180_000),
+        art: None,
+        genres: vec!["R&B".into()],
+    }];
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 720.0))
+        .build_eframe(move |cc| {
+            crate::theme::apply(&cc.egui_ctx);
+            app
+        });
+    harness.run_steps(2);
+    harness.get(By::new().role(egui::Role::TextInput)).focus();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Nights, Frank Ocean, Blonde, 3:00")
+        .click_secondary();
+    harness.run_steps(2);
+    harness.get_by_label("Add to queue").click();
+    harness.run_steps(2);
+    let state = harness.state();
+    assert_eq!(state.player.queue.len(), 1);
+    assert_eq!(state.player.queue[0].item.id, "s1");
+    assert_eq!(state.player.queue[0].item.title.as_deref(), Some("Nights"));
+}
+
+#[test]
 fn artist_page_plays_top_songs() {
     use apple_music_core::models::{Album, Artist, ArtistDetail, Track};
 
