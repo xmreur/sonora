@@ -2,7 +2,7 @@
 //! - Disk-streaming global 3-probe BPM & 12-bin Camelot key analysis (~30 KB transient)
 //! - 45 s bar/downbeat & center-channel vocal-gap phrase detection
 //! - Seamless 1–2 bar DJ beat-looping (`i16` compact buffer with 15 ms equal-power seam)
-//! - Pitch-preserving WSOLA time-stretching (≤ 32 KB ring, dropped once rate hits 1.0×)
+//! - Pitch-preserving WSOLA time-stretching (≤ 64 KB ring, dropped once rate hits 1.0×)
 //! - Stack-only 3-band DJ EQ (`Low`/`Mid`/`High`) + RMS loudness matching + 1/2-beat echo wash
 //! - Sample-exact inline [`MixSource`] (0.00 ms handoff jitter) with live `mix_progress` telemetry
 //! - Active RSS ceiling guard (`RSS_GUARD_MB = 320`) to keep process RAM strictly under 350–400 MB.
@@ -1908,18 +1908,18 @@ impl LoopBuffer {
 }
 
 // ---------------------------------------------------------------------------
-// Pitch-Preserving WSOLA Time-Stretcher (≤ 32 KB transient, dropped at 1.0×)
+// Pitch-Preserving WSOLA Time-Stretcher (≤ 64 KB transient, dropped at 1.0×)
 // ---------------------------------------------------------------------------
 
 /// Lightweight streaming WSOLA (Waveform Similarity Overlap-Add) time-stretcher.
 /// Changes tempo by `rate` (`0.84..=1.16`) while preserving exact musical pitch/key!
-/// Total memory footprint: ~32 KB stereo ring, allocated lazily and dropped to
+/// Total memory footprint: ≤64 KB stereo ring, allocated lazily and dropped to
 /// `None` the moment the tempo glide finishes.
 struct WsolaStretcher {
     channels: usize,
     win_frames: usize, // ~40 ms Hann grain
     hop_out: usize,    // 50% overlap synthesis hop (~20 ms)
-    search_rad: usize, // ±5 ms similarity search radius
+    search_rad: usize, // ±20 ms similarity search (covers a 25 Hz half-period)
     in_buf: Vec<f32>,  // interleaved input sliding window
     in_frames: usize,
     out_ola: Vec<f32>, // 2 * hop_out overlap-add buffer
@@ -1937,7 +1937,7 @@ impl WsolaStretcher {
         let ch = channels.clamp(1, MAX_DSP_CHANNELS);
         let win_frames = ((rate as usize) * 40 / 1000).clamp(256, 2048) & !1;
         let hop_out = win_frames / 2;
-        let search_rad = ((rate as usize) * 5 / 1000).clamp(32, hop_out / 2);
+        let search_rad = ((rate as usize) * 20 / 1000).clamp(32, hop_out.max(32));
         Self {
             channels: ch,
             win_frames,
@@ -2342,32 +2342,45 @@ pub fn fade_out_gain(curve: EnvelopeKind, t: f32) -> f32 {
     }
 }
 
+/// Fixed duration of the 3-band bass swap across the midpoint downbeat.
+/// A short absolute-time crossfade avoids two basslines beating/fluttering
+/// together for seconds when Smart Mix chooses a long 4–8 bar blend.
+pub const BASS_SWAP_MS: f32 = 60.0;
+
+/// Half-width of the bass swap as a fraction of the whole blend duration.
+#[inline]
+fn bass_swap_half_t(duration_ms: u32) -> f32 {
+    ((BASS_SWAP_MS * 0.5) / duration_ms.max(1) as f32).clamp(0.0005, 0.12)
+}
+
 /// 3-band DJ incoming gains `(low, mid, high)`:
 /// - Highs blend in first (`0.00..0.55`)
 /// - Mids stay shut until `mid_open - 0.08`, then cosine-open over `0.40`
-/// - Lows swap on the midpoint downbeat (`0.44..0.56`)
+/// - Lows swap quickly on the midpoint downbeat via `swap_half` (progress units)
 #[inline]
-pub fn dj_3band_in_gains(t: f32, mid_open: f32) -> (f32, f32, f32) {
+pub fn dj_3band_in_gains(t: f32, mid_open: f32, swap_half: f32) -> (f32, f32, f32) {
     let t = t.clamp(0.0, 1.0);
     let hi = fade_in_gain(EnvelopeKind::Cosine, (t / 0.55).clamp(0.0, 1.0));
     let mid = fade_in_gain(
         EnvelopeKind::Cosine,
         ((t - (mid_open - 0.08)) / 0.40).clamp(0.0, 1.0),
     );
-    let lo = (((t - 0.44) / 0.12).clamp(0.0, 1.0) * FRAC_PI_2).sin();
+    let half = swap_half.max(0.0005);
+    let swap = ((t - (0.5 - half)) / (half * 2.0)).clamp(0.0, 1.0);
+    let lo = (swap * FRAC_PI_2).sin();
     (lo, mid, hi)
 }
 
 /// 3-band DJ outgoing gains `(low, mid, high)`:
-/// - Lows drop crisply right at the midpoint downbeat (`0.44..0.56`)
+/// - Lows drop quickly on the midpoint downbeat via `swap_half` (progress units)
 /// - Mids (the vocal) stay up until `mid_open`, then clear
 /// - Highs float away last (`0.45..1.00`)
 #[inline]
-pub fn dj_3band_out_gains(t: f32, mid_open: f32) -> (f32, f32, f32) {
+pub fn dj_3band_out_gains(t: f32, mid_open: f32, swap_half: f32) -> (f32, f32, f32) {
     let t = t.clamp(0.0, 1.0);
-    let lo = (((t - 0.44) / 0.12).clamp(0.0, 1.0) * FRAC_PI_2)
-        .cos()
-        .max(0.0);
+    let half = swap_half.max(0.0005);
+    let swap = ((t - (0.5 - half)) / (half * 2.0)).clamp(0.0, 1.0);
+    let lo = (swap * FRAC_PI_2).cos().max(0.0);
     let mid_start = (mid_open - 0.06).clamp(0.10, 0.80);
     let mid = fade_out_gain(
         EnvelopeKind::Cosine,
@@ -2396,6 +2409,7 @@ pub struct TransitionSource<S> {
     delay_samples_left: u64,
     in_curve: EnvelopeKind,
     in_mid_open: f32,
+    in_swap_half: f32,
     in_total_samples: u64,
     in_pos: u64,
     in_gain_start: f32,
@@ -2416,6 +2430,7 @@ pub struct TransitionSource<S> {
     // Dynamically armed fade-out + optional echo tail
     control: Arc<FadeControl>,
     out_active: Option<(EnvelopeKind, u64, u64)>, // (curve, pos, total)
+    out_swap_half: f32,
     out_echo: Option<EchoOut>,
     echo_tail_left: u64,
     finished: bool,
@@ -2438,6 +2453,7 @@ where
             delay_samples_left: 0,
             in_curve: EnvelopeKind::None,
             in_mid_open: 0.35,
+            in_swap_half: bass_swap_half_t(4_000),
             in_total_samples: 0,
             in_pos: 0,
             in_gain_start: 1.0,
@@ -2453,6 +2469,7 @@ where
             wsola_tail: std::collections::VecDeque::new(),
             control,
             out_active: None,
+            out_swap_half: bass_swap_half_t(4_000),
             out_echo: None,
             echo_tail_left: 0,
             finished: false,
@@ -2499,6 +2516,7 @@ where
             delay_samples_left: ms_to_samples(plan.in_delay_ms),
             in_curve: plan.in_curve,
             in_mid_open: plan.in_mid_open.clamp(0.0, 1.0),
+            in_swap_half: bass_swap_half_t(plan.in_ms),
             in_total_samples: in_samples,
             in_pos: 0,
             in_gain_start: plan.incoming_gain_start.clamp(0.60, 1.60),
@@ -2514,6 +2532,7 @@ where
             wsola_tail: std::collections::VecDeque::new(),
             control,
             out_active: None,
+            out_swap_half: bass_swap_half_t(plan.in_ms),
             out_echo: None,
             echo_tail_left: 0,
             finished: false,
@@ -2656,7 +2675,8 @@ where
                 }
                 EnvelopeKind::ThreeBandDj => {
                     let (low, mid, high) = self.xover.split(ch, sample, self.rate as f32);
-                    let (lo_g, mid_g, hi_g) = dj_3band_in_gains(t, self.in_mid_open);
+                    let (lo_g, mid_g, hi_g) =
+                        dj_3band_in_gains(t, self.in_mid_open, self.in_swap_half);
                     sample = low * lo_g + mid * mid_g + high * hi_g;
                 }
                 _ => {
@@ -2683,6 +2703,7 @@ where
                 // The plan's vocal-open lives on the shared fade. A passthrough
                 // chunklet otherwise keeps the 0.35 default and ducks the vocal early.
                 self.in_mid_open = self.control.mid_open();
+                self.out_swap_half = bass_swap_half_t(ms);
                 if echo_ms > 0 && already == 0 {
                     self.out_echo = Some(EchoOut::new(self.rate, self.channels, echo_ms));
                 }
@@ -2723,7 +2744,8 @@ where
                 }
                 EnvelopeKind::ThreeBandDj => {
                     let (low, mid, high) = self.xover.split(ch, sample, self.rate as f32);
-                    let (lo_g, mid_g, hi_g) = dj_3band_out_gains(t, self.in_mid_open);
+                    let (lo_g, mid_g, hi_g) =
+                        dj_3band_out_gains(t, self.in_mid_open, self.out_swap_half);
                     sample = low * lo_g + mid * mid_g + high * hi_g;
                 }
                 _ => {
@@ -3293,8 +3315,9 @@ mod tests {
 
     #[test]
     fn dj_3band_swaps_bass_at_midpoint_and_enters_highs_first() {
-        let (in_lo0, in_mid0, in_hi0) = dj_3band_in_gains(0.2, 0.35);
-        let (out_lo0, _, _) = dj_3band_out_gains(0.2, 0.35);
+        let swap = bass_swap_half_t(6_000);
+        let (in_lo0, in_mid0, in_hi0) = dj_3band_in_gains(0.2, 0.35, swap);
+        let (out_lo0, _, _) = dj_3band_out_gains(0.2, 0.35, swap);
         assert_eq!(in_lo0, 0.0, "incoming bass stays muted early");
         assert!(in_hi0 > 0.25, "incoming highs enter first");
         assert_eq!(
@@ -3303,24 +3326,87 @@ mod tests {
         );
         assert!((out_lo0 - 1.0).abs() < 1e-5, "outgoing bass holds early");
 
-        let (in_lo1, _, _) = dj_3band_in_gains(0.65, 0.35);
-        let (out_lo1, _, _) = dj_3band_out_gains(0.65, 0.35);
+        let (in_lo1, _, _) = dj_3band_in_gains(0.65, 0.35, swap);
+        let (out_lo1, _, _) = dj_3band_out_gains(0.65, 0.35, swap);
         assert!(
             (in_lo1 - 1.0).abs() < 1e-5,
             "incoming bass full after downbeat swap"
         );
         assert_eq!(out_lo1, 0.0, "outgoing bass cut after downbeat swap");
 
-        let (_, in_mid_open, _) = dj_3band_in_gains(0.70, 0.35);
+        let (_, in_mid_open, _) = dj_3band_in_gains(0.70, 0.35, swap);
         assert!(
             in_mid_open > 0.9,
             "mids are open by 0.70 when mid_open is 0.35, got {in_mid_open}"
         );
-        let (_, out_mid, _) = dj_3band_out_gains(0.40, 0.70);
+        let (_, out_mid, _) = dj_3band_out_gains(0.40, 0.70, swap);
         assert!(
             out_mid > 0.9,
             "outgoing vocal holds while the lyric is still in the blend, got {out_mid}"
         );
+    }
+
+    #[test]
+    fn long_blend_keeps_bass_swap_short_and_centered() {
+        let blend_ms = 16_000u32;
+        let swap = bass_swap_half_t(blend_ms);
+        let swap_ms = swap * 2.0 * blend_ms as f32;
+        assert!(
+            (swap_ms - BASS_SWAP_MS).abs() < 0.1,
+            "bass swap must stay {BASS_SWAP_MS} ms regardless of blend length, got {swap_ms} ms"
+        );
+
+        let before = 0.5 - swap * 2.0;
+        let after = 0.5 + swap * 2.0;
+        let (in_before, _, _) = dj_3band_in_gains(before, 0.35, swap);
+        let (out_before, _, _) = dj_3band_out_gains(before, 0.35, swap);
+        assert_eq!(in_before, 0.0, "incoming bass waits for the swap");
+        assert!((out_before - 1.0).abs() < 1e-5, "outgoing bass untouched");
+
+        let (in_mid, _, _) = dj_3band_in_gains(0.5, 0.35, swap);
+        let (out_mid, _, _) = dj_3band_out_gains(0.5, 0.35, swap);
+        assert!((in_mid - (FRAC_PI_2 * 0.5).sin()).abs() < 1e-4);
+        assert!((out_mid - (FRAC_PI_2 * 0.5).cos()).abs() < 1e-4);
+        assert!((in_mid * in_mid + out_mid * out_mid - 1.0).abs() < 1e-5);
+
+        let (in_after, _, _) = dj_3band_in_gains(after, 0.35, swap);
+        let (out_after, _, _) = dj_3band_out_gains(after, 0.35, swap);
+        assert!((in_after - 1.0).abs() < 1e-5, "incoming bass takes over");
+        assert_eq!(out_after, 0.0, "outgoing bass fully swapped out");
+    }
+
+    #[test]
+    fn wsola_preserves_bass_envelope_at_extreme_rates() {
+        let rate = 44_100u32;
+        let len = rate as usize * 3;
+        for rate_ratio in [0.84f64, 1.16] {
+            for freq in [40.0f32, 60.0] {
+                let samples: Vec<f32> = (0..len)
+                    .map(|i| 0.7 * (2.0 * PI * freq * i as f32 / rate as f32).sin())
+                    .collect();
+                let mut wsola = WsolaStretcher::new(rate, 1);
+                let mut iter = samples.into_iter();
+                let mut pull = || iter.next();
+                let mut out = Vec::new();
+                while let Some(s) = wsola.next_sample(rate_ratio, &mut pull) {
+                    out.push(s);
+                }
+                let win = rate as usize / 10; // 100 ms
+                let rms: Vec<f32> = out
+                    .chunks_exact(win)
+                    .skip(5)
+                    .take(out.len() / win - 10)
+                    .map(|c| (c.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt())
+                    .collect();
+                let min = rms.iter().cloned().fold(f32::INFINITY, f32::min);
+                let max = rms.iter().cloned().fold(0.0f32, f32::max);
+                let ratio = max / min.max(1e-9);
+                assert!(
+                    ratio < 1.01,
+                    "WSOLA bass envelope modulated at rate {rate_ratio} f={freq} Hz: min={min:.4} max={max:.4} ratio={ratio:.3}"
+                );
+            }
+        }
     }
 
     #[test]
