@@ -120,8 +120,115 @@ impl TrackRow {
 /// the artist and album names open their pages and do not.
 pub struct TrackRowHit {
     pub response: egui::Response,
-    pub artist_clicked: bool,
+    /// Specific artist name clicked when the row has multiple artists.
+    pub artist_clicked: Option<String>,
     pub album_clicked: bool,
+}
+
+/// Split Apple Music's combined artist field (`A & B`) into separate
+/// clickable names, trimming blank pieces.
+pub fn artist_names(artist: &str) -> Vec<&str> {
+    let artist = artist.trim();
+    if artist.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<&str> = artist
+        .split(" & ")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        vec![artist]
+    } else {
+        names
+    }
+}
+
+/// Lay out artist names as separate links starting at `pos`, scaling or
+/// truncating to fit `max_width`. Returns the name of the clicked artist.
+pub fn paint_artist_links(
+    ui: &Ui,
+    id: egui::Id,
+    pos: Pos2,
+    max_width: f32,
+    artist: &str,
+    font: FontId,
+    color: Color32,
+) -> Option<String> {
+    let names = artist_names(artist);
+    if names.is_empty() || max_width <= 0.0 {
+        return None;
+    }
+    let sep = " & ";
+    let painter = ui.painter();
+    let sep_w = text_width(painter, sep, font.clone());
+    let widths: Vec<f32> = names
+        .iter()
+        .map(|name| text_width(painter, name, font.clone()))
+        .collect();
+    let natural_total: f32 =
+        widths.iter().sum::<f32>() + sep_w * names.len().saturating_sub(1) as f32;
+    let h = painter
+        .layout_no_wrap("Ag".to_owned(), font.clone(), color)
+        .size()
+        .y;
+    let scale = if natural_total > max_width && natural_total > 0.0 {
+        max_width / natural_total
+    } else {
+        1.0
+    };
+    let mut x = pos.x;
+    let mut clicked = None;
+    for (i, name) in names.iter().enumerate() {
+        let w = widths[i] * scale;
+        if w > 0.0 {
+            let rect = Rect::from_min_size(pos2(x, pos.y), vec2(w, h));
+            if text_link(
+                ui,
+                id.with(i),
+                rect,
+                name,
+                font.clone(),
+                color,
+                "Open artist",
+            ) {
+                clicked = Some((*name).to_owned());
+            }
+            x += w;
+        }
+        if i + 1 < names.len() {
+            let sw = sep_w * scale;
+            ui.painter()
+                .text(pos2(x, pos.y), Align2::LEFT_TOP, sep, font.clone(), color);
+            x += sw;
+        }
+    }
+    clicked
+}
+
+/// One row of clickable artist links sized to its text (or capped to the
+/// available width). Returns the clicked artist name.
+pub fn artist_links(ui: &mut Ui, artist: &str, font: FontId, color: Color32) -> Option<String> {
+    let names = artist_names(artist);
+    if names.is_empty() {
+        return None;
+    }
+    let painter = ui.painter();
+    let sep = " & ";
+    let sep_w = text_width(painter, sep, font.clone());
+    let natural_total: f32 = names
+        .iter()
+        .map(|name| text_width(painter, name, font.clone()))
+        .sum::<f32>()
+        + sep_w * names.len().saturating_sub(1) as f32;
+    let h = painter
+        .layout_no_wrap("Ag".to_owned(), font.clone(), color)
+        .size()
+        .y;
+    let width = natural_total.min(ui.available_width().max(1.0));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    let id = ui.scope_id().with(("artist-links", ui.next_auto_id()));
+    paint_artist_links(ui, id, rect.left_top(), width, artist, font, color)
 }
 
 pub fn track_row(ui: &mut Ui, row: &TrackRow) -> TrackRowHit {
@@ -303,8 +410,8 @@ fn text_width(painter: &Painter, text: &str, font: FontId) -> f32 {
         .x
 }
 
-/// Artist and album as separate links (`Artist · Album`). A row that only
-/// has `sub` stays one plain line.
+/// Artist names and album as separate links (`Artist1 & Artist2 · Album`).
+/// A row that only has `sub` stays one plain line.
 fn paint_sub_line(
     ui: &Ui,
     row_id: egui::Id,
@@ -312,23 +419,29 @@ fn paint_sub_line(
     max_width: f32,
     row: &TrackRow,
     color: Color32,
-) -> (bool, bool) {
-    let artist = row.artist.trim();
+) -> (Option<String>, bool) {
+    let artists = artist_names(&row.artist);
     let album = row.album.trim();
     let font = fonts::body_font(12.0);
-    if artist.is_empty() && album.is_empty() {
+    if artists.is_empty() && album.is_empty() {
         paint_truncated(ui.painter(), &row.sub, font, pos, max_width, color);
-        return (false, false);
+        return (None, false);
     }
     let painter = ui.painter();
-    let sep = if artist.is_empty() || album.is_empty() {
+    let artist_sep_w = text_width(painter, " & ", font.clone());
+    let artist_w: f32 = artists
+        .iter()
+        .map(|name| text_width(painter, name, font.clone()))
+        .sum::<f32>()
+        + artist_sep_w * artists.len().saturating_sub(1) as f32;
+    let sep = if artists.is_empty() || album.is_empty() {
         ""
     } else {
         " · "
     };
     let sep_w = text_width(painter, sep, font.clone());
     let (artist_w, album_w) = sub_widths(
-        text_width(painter, artist, font.clone()),
+        artist_w,
         sep_w,
         text_width(painter, album, font.clone()),
         max_width,
@@ -336,19 +449,19 @@ fn paint_sub_line(
     let h = 16.0;
     let mut x = pos.x;
     let artist_clicked = if artist_w > 0.0 {
-        let rect = Rect::from_min_size(pos2(x, pos.y), vec2(artist_w, h));
-        x += artist_w;
-        text_link(
+        let clicked = paint_artist_links(
             ui,
             row_id.with("artist"),
-            rect,
-            artist,
+            pos2(x, pos.y),
+            artist_w,
+            &row.artist,
             font.clone(),
             color,
-            "Open artist",
-        )
+        );
+        x += artist_w;
+        clicked
     } else {
-        false
+        None
     };
     if !sep.is_empty() && artist_w > 0.0 && album_w > 0.0 {
         painter.text(pos2(x, pos.y), Align2::LEFT_TOP, sep, font.clone(), color);
@@ -924,7 +1037,18 @@ fn bone_detail(ui: &mut Ui, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::sub_widths;
+    use super::{artist_names, sub_widths};
+
+    #[test]
+    fn artist_names_split_collaborations() {
+        assert_eq!(
+            artist_names("Artist1 & Artist2"),
+            vec!["Artist1", "Artist2"]
+        );
+        assert_eq!(artist_names("  A & B & C  "), vec!["A", "B", "C"]);
+        assert_eq!(artist_names("Solo"), vec!["Solo"]);
+        assert!(artist_names("   ").is_empty());
+    }
 
     #[test]
     fn sub_widths_keep_both_names_when_they_fit() {

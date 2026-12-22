@@ -2530,7 +2530,14 @@ impl SonoraApp {
                                         None,
                                     );
                                     if let Some(a) = &artist {
-                                        if Self::marquee_line(
+                                        let clicked = if widgets::artist_names(a).len() > 1 {
+                                            widgets::artist_links(
+                                                ui,
+                                                a,
+                                                fonts::body_font(12.0),
+                                                dim_col,
+                                            )
+                                        } else if Self::marquee_line(
                                             ui,
                                             a,
                                             fonts::body_font(12.0),
@@ -2538,8 +2545,13 @@ impl SonoraApp {
                                             meta_w,
                                             Some("Open artist"),
                                         ) {
+                                            Some(a.clone())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(name) = clicked {
                                             let ctx = ui.ctx().clone();
-                                            self.open_artist_by_name(&ctx, a);
+                                            self.open_artist_by_name(&ctx, &name);
                                         }
                                     }
                                     if let Some(album_name) = &album {
