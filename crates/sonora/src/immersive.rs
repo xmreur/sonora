@@ -1548,22 +1548,11 @@ impl SonoraApp {
         ));
         ui.add_space(4.0);
         if !artist.is_empty() {
-            let resp = ui
-                .add(
-                    egui::Label::new(RichText::new(artist).size(17.0).color(c::ACCENT2))
-                        .sense(Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Open artist");
-            if resp.hovered() {
-                ui.painter().line_segment(
-                    [resp.rect.left_bottom(), resp.rect.right_bottom()],
-                    Stroke::new(1.0, c::ACCENT2),
-                );
-            }
-            if resp.clicked() {
+            if let Some(name) =
+                crate::widgets::artist_links(ui, artist, fonts::body_font(17.0), c::ACCENT2)
+            {
                 let ctx = ui.ctx().clone();
-                self.open_artist_by_name(&ctx, artist);
+                self.open_artist_by_name(&ctx, &name);
             }
             ui.add_space(8.0);
         }
@@ -1757,23 +1746,15 @@ impl SonoraApp {
                 .color(c::TEXT.gamma_multiply(alpha)),
         ));
         if !artist.is_empty() {
-            let resp = ui.add(
-                egui::Label::new(
-                    RichText::new(artist)
-                        .size(qfont(lerp(18.0, 14.0, mix)))
-                        .color(Color32::from_white_alpha(220).gamma_multiply(alpha)),
-                )
-                .sense(Sense::click()),
-            );
-            if resp.hovered() {
-                ui.painter().line_segment(
-                    [resp.rect.left_bottom(), resp.rect.right_bottom()],
-                    Stroke::new(1.0, Color32::from_white_alpha(220).gamma_multiply(alpha)),
-                );
-            }
-            if resp.clicked() {
+            let color = Color32::from_white_alpha(220).gamma_multiply(alpha);
+            if let Some(name) = crate::widgets::artist_links(
+                ui,
+                artist,
+                fonts::body_font(qfont(lerp(18.0, 14.0, mix))),
+                color,
+            ) {
                 let ctx = ui.ctx().clone();
-                self.open_artist_by_name(&ctx, artist);
+                self.open_artist_by_name(&ctx, &name);
             }
         }
         if !album.is_empty() {

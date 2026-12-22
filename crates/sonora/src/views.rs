@@ -1155,11 +1155,13 @@ fn track_nav_menu(
         });
         ui.close();
     }
-    if !artist.is_empty() && ui.button(format!("Artist → {artist}")).clicked() {
-        out.push(NavAct::Artist {
-            name: artist.to_owned(),
-        });
-        ui.close();
+    for name in widgets::artist_names(artist) {
+        if ui.button(format!("Artist → {name}")).clicked() {
+            out.push(NavAct::Artist {
+                name: name.to_owned(),
+            });
+            ui.close();
+        }
     }
     if !album.is_empty() && ui.button(format!("Album → {album}")).clicked() {
         out.push(NavAct::Album {
@@ -1327,10 +1329,8 @@ impl SonoraApp {
             if let Some(err) = self.library.failed.get(&t.id) {
                 hit.response.clone().on_hover_text(err);
             }
-            if hit.artist_clicked {
-                nav.push(NavAct::Artist {
-                    name: t.artist.clone(),
-                });
+            if let Some(name) = hit.artist_clicked {
+                nav.push(NavAct::Artist { name });
             } else if hit.album_clicked {
                 nav.push(NavAct::Album {
                     artist: t.artist.clone(),
@@ -3075,8 +3075,8 @@ impl SonoraApp {
                     }
                     let artist = e.item.artist.clone().unwrap_or_default();
                     let album = e.album.clone().unwrap_or_default();
-                    if hit.artist_clicked {
-                        nav.push(NavAct::Artist { name: artist });
+                    if let Some(name) = hit.artist_clicked {
+                        nav.push(NavAct::Artist { name });
                     } else if hit.album_clicked {
                         nav.push(NavAct::Album { artist, album });
                     } else if hit.response.clicked() {
@@ -3235,16 +3235,12 @@ impl SonoraApp {
                     .color(c::TEXT),
             );
             let lyric_artist = engine.artist().to_owned();
-            if !lyric_artist.is_empty()
-                && widgets::name_link(
-                    ui,
-                    &lyric_artist,
-                    fonts::body_font(14.0),
-                    c::DIM,
-                    "Open artist",
-                )
-            {
-                open_lyric_artist = Some(lyric_artist);
+            if !lyric_artist.is_empty() {
+                if let Some(name) =
+                    widgets::artist_links(ui, &lyric_artist, fonts::body_font(14.0), c::DIM)
+                {
+                    open_lyric_artist = Some(name);
+                }
             }
             // Caption (old lyricCaption) — synced lines only.
             if matches!(state, LyricState::Lines) {
@@ -3374,17 +3370,11 @@ impl SonoraApp {
                     .color(c::TEXT),
             );
             let artist_name = album.artist.trim();
-            if !artist_name.is_empty()
-                && widgets::name_link(
-                    ui,
-                    artist_name,
-                    fonts::body_font(15.0),
-                    c::ACCENT2,
-                    "Open artist",
-                )
+            if let Some(name) =
+                widgets::artist_links(ui, artist_name, fonts::body_font(15.0), c::ACCENT2)
             {
                 let ctx = ui.ctx().clone();
-                self.open_artist_by_name(&ctx, artist_name);
+                self.open_artist_by_name(&ctx, &name);
             }
             let meta = album_meta(album, &detail.tracks);
             if !meta.is_empty() {
@@ -4613,9 +4603,9 @@ impl SonoraApp {
                 self.open_album_by_name(&ctx, &artist, album);
             }
         }
-        if head.open_artist {
+        if let Some(name) = head.open_artist {
             let ctx = ui.ctx().clone();
-            self.open_artist_by_name(&ctx, &artist);
+            self.open_artist_by_name(&ctx, &name);
         }
         if head.play {
             let entries = download_mirrors(&self.backend.state.downloads.root(), tracks);
@@ -4662,9 +4652,9 @@ impl SonoraApp {
                 ..Default::default()
             };
             let hit = widgets::track_row(ui, &row);
-            if hit.artist_clicked && !track.artist.trim().is_empty() {
+            if let Some(name) = hit.artist_clicked {
                 let ctx = ui.ctx().clone();
-                self.open_artist_by_name(&ctx, &track.artist);
+                self.open_artist_by_name(&ctx, &name);
             } else if hit.album_clicked && !track.album.trim().is_empty() {
                 let ctx = ui.ctx().clone();
                 if let Some(id) = track.album_id.as_deref().filter(|id| !id.is_empty()) {
@@ -4816,9 +4806,9 @@ impl SonoraApp {
             let ctx = ui.ctx().clone();
             self.open_album_by_name(&ctx, &face.heading_artist, &face.heading);
         }
-        if head.open_artist {
+        if let Some(name) = head.open_artist {
             let ctx = ui.ctx().clone();
-            self.open_artist_by_name(&ctx, &face.heading_artist);
+            self.open_artist_by_name(&ctx, &name);
         }
         if head.play {
             let mirrors = file_mirrors(&group.tracks);
@@ -4861,9 +4851,9 @@ impl SonoraApp {
                 ..Default::default()
             };
             let hit = widgets::track_row(ui, &row);
-            if hit.artist_clicked && !track.artist.trim().is_empty() {
+            if let Some(name) = hit.artist_clicked {
                 let ctx = ui.ctx().clone();
-                self.open_artist_by_name(&ctx, &track.artist);
+                self.open_artist_by_name(&ctx, &name);
             } else if hit.album_clicked && !track.album.trim().is_empty() {
                 let ctx = ui.ctx().clone();
                 self.open_album_by_name(&ctx, &track.artist, &track.album);
@@ -5778,7 +5768,7 @@ fn shelf_picker(ui: &mut Ui, shelf: &mut Shelf) {
 
 struct AlbumHeadClick {
     open_album: bool,
-    open_artist: bool,
+    open_artist: Option<String>,
     play: bool,
 }
 
@@ -5794,7 +5784,7 @@ fn shelf_album_head(
 ) -> AlbumHeadClick {
     let mut clicked = AlbumHeadClick {
         open_album: false,
-        open_artist: false,
+        open_artist: None,
         play: false,
     };
     ui.add_space(8.0);
@@ -5822,10 +5812,8 @@ fn shelf_album_head(
                         .color(c::TEXT),
                 );
             }
-            if !artist.trim().is_empty()
-                && widgets::name_link(ui, artist, fonts::body_font(14.0), c::DIM, "Open artist")
-            {
-                clicked.open_artist = true;
+            if let Some(name) = widgets::artist_links(ui, artist, fonts::body_font(14.0), c::DIM) {
+                clicked.open_artist = Some(name);
             }
             ui.label(RichText::new(song_count(count)).size(13.0).color(c::DIM));
             ui.add_space(10.0);
