@@ -857,8 +857,67 @@ impl Default for SonoraApp {
 /// One activation in the search-field history popup.
 pub(crate) enum SearchHistAct {
     Play(crate::store::SearchHistoryItem),
+    PlayNext(crate::store::SearchHistoryItem),
+    Append(crate::store::SearchHistoryItem),
+    Favorite(String),
+    Download {
+        id: String,
+        title: String,
+    },
+    RemoveDownload(String),
+    AddTo {
+        playlist: String,
+        item: crate::store::SearchHistoryItem,
+    },
+    NewPlaylistWith(crate::store::SearchHistoryItem),
+    Lyrics {
+        id: String,
+        title: String,
+        artist: String,
+    },
+    Artist {
+        name: String,
+    },
+    Album {
+        artist: String,
+        album: String,
+    },
     Remove(String),
     Clear,
+}
+
+/// Shared tail of the history row menu: Lyrics / Artist → / Album →.
+fn history_nav_menu(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    out: &mut Option<SearchHistAct>,
+) {
+    if ui.button("Lyrics").clicked() {
+        *out = Some(SearchHistAct::Lyrics {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+        });
+        ui.close();
+    }
+    let artist = artist.trim();
+    if !artist.is_empty() && ui.button(format!("Artist → {artist}")).clicked() {
+        *out = Some(SearchHistAct::Artist {
+            name: artist.to_owned(),
+        });
+        ui.close();
+    }
+    let album = album.trim();
+    if !album.is_empty() && ui.button(format!("Album → {album}")).clicked() {
+        *out = Some(SearchHistAct::Album {
+            artist: artist.to_owned(),
+            album: album.to_owned(),
+        });
+        ui.close();
+    }
 }
 
 /// Accessible name for a history row: every stored field the row draws.
@@ -898,13 +957,13 @@ fn song_meta_line(artist: &str, album: &str) -> String {
 }
 
 fn played_history_row(
+    app: &mut SonoraApp,
     ui: &mut egui::Ui,
     item: &crate::store::SearchHistoryItem,
-    covers: &mut artwork::Covers,
-    backend: &Backend,
     out: &mut Option<SearchHistAct>,
 ) {
     let crate::store::SearchHistoryItem::Played {
+        id,
         title,
         artist,
         album,
@@ -922,7 +981,7 @@ fn played_history_row(
     let cover = art
         .as_deref()
         .filter(|url| !url.is_empty())
-        .and_then(|url| covers.get(ui.ctx(), backend, url, 60));
+        .and_then(|url| app.covers.get(ui.ctx(), &app.backend, url, 60));
 
     let width = ui.available_width();
     ui.allocate_ui_with_layout(
@@ -949,6 +1008,63 @@ fn played_history_row(
             }
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
             resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+            resp.context_menu(|ui| {
+                if ui.button("Play").clicked() {
+                    *out = Some(SearchHistAct::Play(item.clone()));
+                    ui.close();
+                }
+                if ui.button("Play next").clicked() {
+                    *out = Some(SearchHistAct::PlayNext(item.clone()));
+                    ui.close();
+                }
+                if ui.button("Add to queue").clicked() {
+                    *out = Some(SearchHistAct::Append(item.clone()));
+                    ui.close();
+                }
+                if ui.button("♥ Add to favorites").clicked() {
+                    *out = Some(SearchHistAct::Favorite(id.clone()));
+                    ui.close();
+                }
+                if app.library.saved_ids.contains(id) {
+                    if ui.button("Remove download").clicked() {
+                        *out = Some(SearchHistAct::RemoveDownload(id.clone()));
+                        ui.close();
+                    }
+                } else if ui.button("Download").clicked() {
+                    *out = Some(SearchHistAct::Download {
+                        id: id.clone(),
+                        title: title.clone(),
+                    });
+                    ui.close();
+                }
+                ui.separator();
+                history_nav_menu(ui, id, title, artist, album, out);
+                ui.menu_button("Add to playlist", |ui| {
+                    app.sync_library_playlists(
+                        ui.ctx(),
+                        crate::views::PLAYLIST_MENU_MAX_AGE,
+                        false,
+                    );
+                    let mut picked = None;
+                    app.playlist_menu_list(ui, |pid| picked = Some(pid));
+                    if let Some(playlist) = picked {
+                        *out = Some(SearchHistAct::AddTo {
+                            playlist,
+                            item: item.clone(),
+                        });
+                        ui.close();
+                    }
+                });
+                if ui.button("+ New playlist…").clicked() {
+                    *out = Some(SearchHistAct::NewPlaylistWith(item.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Remove from history").clicked() {
+                    *out = Some(SearchHistAct::Remove(key.clone()));
+                    ui.close();
+                }
+            });
 
             let remove_tip = if title.trim().is_empty() {
                 "Remove".to_owned()
@@ -1221,6 +1337,82 @@ impl SonoraApp {
                 self.remember_search(item);
                 self.play_queue(ctx, vec![entry], 0);
             }
+            SearchHistAct::PlayNext(item) => {
+                let Some(entry) = item.played_mirror() else {
+                    return;
+                };
+                self.queue_play_next(ctx, vec![entry]);
+                self.set_status("Playing next.");
+            }
+            SearchHistAct::Append(item) => {
+                let Some(entry) = item.played_mirror() else {
+                    return;
+                };
+                self.queue_append(ctx, vec![entry]);
+                self.set_status("Added to queue.");
+            }
+            SearchHistAct::Favorite(id) => {
+                if id.is_empty() {
+                    return;
+                }
+                let state = self.backend.state.clone();
+                let ctx = ctx.clone();
+                self.backend.fire_msg(&ctx, "favorites", async move {
+                    shell::commands::add_to_favorites(&state, vec![id]).await
+                });
+            }
+            SearchHistAct::Download { id, title } => {
+                if id.is_empty() {
+                    return;
+                }
+                let title = title.trim();
+                let label = if title.is_empty() {
+                    format!("Track · {id}")
+                } else {
+                    format!("Track · {title}")
+                };
+                self.enqueue_download(ctx, vec![id], label);
+            }
+            SearchHistAct::RemoveDownload(id) => {
+                if id.is_empty() {
+                    return;
+                }
+                self.remove_download(ctx, id);
+            }
+            SearchHistAct::AddTo { playlist, item } => {
+                let crate::store::SearchHistoryItem::Played { id, .. } = &item else {
+                    return;
+                };
+                if id.is_empty() {
+                    return;
+                }
+                let song = id.clone();
+                let state = self.backend.state.clone();
+                let ctx = ctx.clone();
+                self.backend
+                    .fire_playlist_edit(&ctx, "add to playlist", async move {
+                        shell::commands::add_to_playlist(&state, playlist, vec![song]).await
+                    });
+            }
+            SearchHistAct::NewPlaylistWith(item) => {
+                let crate::store::SearchHistoryItem::Played { id, .. } = &item else {
+                    return;
+                };
+                if id.is_empty() {
+                    return;
+                }
+                self.catalog.dialog = Some(Dialog::NewPlaylist {
+                    name: String::new(),
+                    add_song: Some(id.clone()),
+                });
+            }
+            SearchHistAct::Lyrics { id, title, artist } => {
+                self.open_lyrics_for(ctx, &id, &title, &artist);
+            }
+            SearchHistAct::Artist { name } => self.open_artist_by_name(ctx, &name),
+            SearchHistAct::Album { artist, album } => {
+                self.open_album_by_name(ctx, &artist, &album);
+            }
             SearchHistAct::Remove(key) => {
                 if crate::store::remove_search_history(&mut self.search_history, &key) {
                     crate::store::save_search_history(&self.search_history);
@@ -1242,13 +1434,12 @@ impl SonoraApp {
     /// egui's popup flag: a click outside clears it, a click on a row
     /// does not.
     fn show_search_history(
+        &mut self,
         anchor: &egui::Response,
         history: &[crate::store::SearchHistoryItem],
         typed: &str,
         open: &mut bool,
         out: &mut Option<SearchHistAct>,
-        covers: &mut artwork::Covers,
-        backend: &Backend,
     ) {
         use crate::store::{search_history_matches, SearchHistoryItem};
         let played: Vec<&SearchHistoryItem> = search_history_matches(history, typed)
@@ -1285,7 +1476,7 @@ impl SonoraApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for item in &played {
-                            played_history_row(ui, item, covers, backend, out);
+                            played_history_row(self, ui, item, out);
                         }
                     });
                 ui.add_space(4.0);
@@ -2173,14 +2364,12 @@ impl SonoraApp {
                         let history = self.search_history.clone();
                         let typed = self.search_input.clone();
                         let mut open = self.search_history_open;
-                        Self::show_search_history(
+                        self.show_search_history(
                             &shown.response,
                             &history,
                             &typed,
                             &mut open,
                             &mut hist,
-                            &mut self.covers,
-                            &self.backend,
                         );
                         self.search_history_open = open;
                     }
