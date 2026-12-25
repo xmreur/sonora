@@ -5304,6 +5304,12 @@ impl SonoraApp {
             "Smooth manual skips",
             "Briefly fade out (150 ms) when skipping tracks manually instead of cutting immediately.",
         );
+        settings_toggle(
+            ui,
+            &mut self.settings.eight_d,
+            "8D audio",
+            "Orbits the mix around your head once every 8 seconds. Best with headphones.",
+        );
     }
 
     fn settings_screen(&mut self, ui: &mut Ui) {

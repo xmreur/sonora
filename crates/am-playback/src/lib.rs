@@ -5,6 +5,7 @@ pub mod cenc;
 pub mod error;
 pub mod ids;
 pub mod pcm_cache;
+pub mod spatial;
 pub mod stream;
 pub mod transition;
 pub mod webplayback;
