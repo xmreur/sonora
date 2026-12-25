@@ -2317,6 +2317,10 @@ pub async fn player_volume(state: &AppState, level: f32) -> Result<(), String> {
     state.native.set_volume(level.clamp(0.0, 1.0))
 }
 
+pub async fn player_set_8d(state: &AppState, enabled: bool) -> Result<(), String> {
+    state.native.set_8d_enabled(enabled)
+}
+
 pub async fn player_append(state: &AppState, items: Vec<QueueItem>) -> Result<(), String> {
     let pre = items.clone();
     state.native.queue_append(items)?;

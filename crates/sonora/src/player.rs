@@ -829,6 +829,8 @@ pub struct PlayerUi {
     /// `(track id, title, playing, cover present)`.
     discord_key: Option<(String, String, bool, bool)>,
     pub volume_applied: f32,
+    /// Last pushed 8D-effect toggle.
+    eight_d_applied: bool,
     /// Volume to restore after a mute (`M`).
     pub(crate) mute_restore: Option<f32>,
     notifications_applied: bool,
@@ -886,6 +888,7 @@ impl Default for PlayerUi {
             discord_pos: None,
             discord_key: None,
             volume_applied: f32::NAN,
+            eight_d_applied: false,
             mute_restore: None,
             notifications_applied: false,
             discord_applied: false,
@@ -2674,6 +2677,7 @@ impl SonoraApp {
             // check below always fires once.
             self.player.notifications_applied = false;
             self.player.discord_applied = false;
+            self.player.eight_d_applied = false;
             self.player.settings_bootstrapped = true;
         }
         let volume = self.settings.volume.clamp(0.0, 100.0);
@@ -2683,6 +2687,14 @@ impl SonoraApp {
             let gain = Self::volume_gain(volume);
             self.backend.fire(ctx, "volume", async move {
                 shell::commands::player_volume(&state, gain).await
+            });
+        }
+        if self.settings.eight_d != self.player.eight_d_applied {
+            self.player.eight_d_applied = self.settings.eight_d;
+            let enabled = self.settings.eight_d;
+            let state = self.backend.state.clone();
+            self.backend.fire(ctx, "8d audio", async move {
+                shell::commands::player_set_8d(&state, enabled).await
             });
         }
         if self.settings.notifications != self.player.notifications_applied {

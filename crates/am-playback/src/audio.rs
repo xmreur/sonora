@@ -1474,11 +1474,166 @@ fn prog_file_analysis(p: &ProgState) -> Option<AnalysisPcm> {
     })
 }
 
+/// Stereo output bus: a rodio mixer whose final mix passes through the 8D
+/// effect before reaching the OS device. Replaces `MixerDeviceSink` so the
+/// effect sits after both decks, keeping its orbit continuous across
+/// track changes, seeks and transitions.
+struct OutputSink {
+    mixer: rodio::mixer::Mixer,
+    _stream: rodio::cpal::Stream,
+}
+
+impl OutputSink {
+    fn open(control: crate::spatial::EightDControl, stream_dead: Arc<AtomicBool>) -> Result<Self> {
+        use rodio::cpal::traits::{DeviceTrait, HostTrait};
+        let host = rodio::cpal::default_host();
+        let mut devices: Vec<rodio::cpal::Device> = Vec::new();
+        if let Some(dev) = host.default_output_device() {
+            devices.push(dev);
+        }
+        if let Ok(iter) = host.output_devices() {
+            for dev in iter {
+                if devices.len() >= 8 {
+                    break;
+                }
+                devices.push(dev);
+            }
+        }
+
+        for device in devices {
+            let Ok(default) = device.default_output_config() else {
+                continue;
+            };
+            let format = default.sample_format();
+            let mut candidates: Vec<rodio::cpal::StreamConfig> = Vec::new();
+            // Match rodio's ~50 ms fixed buffer for the preferred config.
+            let mut fixed = default.config();
+            let rate = fixed.sample_rate.max(1);
+            fixed.buffer_size = rodio::cpal::BufferSize::Fixed(((rate / 20).max(2)) & !1);
+            candidates.push(fixed);
+            candidates.push(default.config());
+            if let Ok(ranges) = device.supported_output_configs() {
+                for range in ranges {
+                    candidates.push(range.with_max_sample_rate().config());
+                    if candidates.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+            for config in candidates {
+                if config.channels == 0 || config.sample_rate == 0 {
+                    continue;
+                }
+                match Self::build(
+                    &device,
+                    format,
+                    config,
+                    control.clone(),
+                    Arc::clone(&stream_dead),
+                ) {
+                    Ok((mixer, stream)) => {
+                        return Ok(Self {
+                            mixer,
+                            _stream: stream,
+                        })
+                    }
+                    Err(e) => eprintln!("audio: output attempt failed ({e})"),
+                }
+            }
+        }
+        Err(PlaybackError::Audio(
+            "output: no usable audio device".into(),
+        ))
+    }
+
+    fn build(
+        device: &rodio::cpal::Device,
+        format: rodio::cpal::SampleFormat,
+        config: rodio::cpal::StreamConfig,
+        control: crate::spatial::EightDControl,
+        stream_dead: Arc<AtomicBool>,
+    ) -> std::result::Result<(rodio::mixer::Mixer, rodio::cpal::Stream), String> {
+        use rodio::cpal::SampleFormat as F;
+        macro_rules! build {
+            ($($fmt:pat => $ty:ty),+ $(,)?) => {
+                match format {
+                    $( $fmt => Self::build_typed::<$ty>(device, config, control, stream_dead) ),+,
+                    other => Err(format!("unsupported sample format {other:?}")),
+                }
+            };
+        }
+        build!(
+            F::F32 => f32,
+            F::F64 => f64,
+            F::I8 => i8,
+            F::I16 => i16,
+            F::I24 => rodio::cpal::I24,
+            F::I32 => i32,
+            F::I64 => i64,
+            F::U8 => u8,
+            F::U16 => u16,
+            F::U24 => rodio::cpal::U24,
+            F::U32 => u32,
+            F::U64 => u64,
+        )
+    }
+
+    fn build_typed<T>(
+        device: &rodio::cpal::Device,
+        config: rodio::cpal::StreamConfig,
+        control: crate::spatial::EightDControl,
+        stream_dead: Arc<AtomicBool>,
+    ) -> std::result::Result<(rodio::mixer::Mixer, rodio::cpal::Stream), String>
+    where
+        T: rodio::cpal::SizedSample + rodio::cpal::FromSample<f32>,
+    {
+        use rodio::cpal::traits::{DeviceTrait, StreamTrait};
+        let channels = NonZeroU16::new(2).expect("stereo bus");
+        let rate = NonZeroU32::new(config.sample_rate.max(1)).expect("rate > 0");
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        let mut source = crate::spatial::EightDSource::new(source, control);
+        let out_channels = usize::from(config.channels).max(1);
+        let stream = device
+            .build_output_stream::<T, _, _>(
+                &config,
+                move |data: &mut [T], _| {
+                    for frame in data.chunks_mut(out_channels) {
+                        let l = source.next().unwrap_or(0.0);
+                        let r = source.next().unwrap_or(0.0);
+                        if out_channels == 1 {
+                            frame[0] = rodio::cpal::Sample::from_sample(0.5 * (l + r));
+                        } else {
+                            frame[0] = rodio::cpal::Sample::from_sample(l);
+                            if frame.len() > 1 {
+                                frame[1] = rodio::cpal::Sample::from_sample(r);
+                            }
+                            for s in &mut frame[2..] {
+                                *s = <T as rodio::cpal::Sample>::EQUILIBRIUM;
+                            }
+                        }
+                    }
+                },
+                move |err| {
+                    eprintln!("audio stream error: {err}");
+                    if stream_fatal(&err) {
+                        stream_dead.store(true, Ordering::Relaxed);
+                    }
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok((mixer, stream))
+    }
+}
+
 pub struct NativeEngine {
     state: Mutex<EngineState>,
-    // Owns the output stream; dropping it stops audio.
-    _device: rodio::stream::MixerDeviceSink,
+    // Owns the output stream; dropping it stops audio. Also owns the mixer
+    // whose final mix carries the 8D effect.
+    _device: OutputSink,
     volume: Mutex<f32>,
+    eight_d: crate::spatial::EightDControl,
     /// Set from the cpal error callback. The device is not rebuilt here;
     /// the next `ensure_engine` drops this engine and opens a new sink.
     stream_dead: Arc<AtomicBool>,
@@ -1487,25 +1642,10 @@ pub struct NativeEngine {
 impl NativeEngine {
     pub fn new() -> Result<Self> {
         let stream_dead = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stream_dead);
-        let device = rodio::stream::DeviceSinkBuilder::from_default_device()
-            .and_then(|builder| {
-                builder
-                    .with_error_callback(move |err| {
-                        eprintln!("audio stream error: {err}");
-                        if stream_fatal(&err) {
-                            flag.store(true, Ordering::Relaxed);
-                        }
-                    })
-                    .open_stream()
-            })
-            .or_else(|e| {
-                eprintln!("audio: sink with error callback failed ({e}); trying fallback");
-                rodio::stream::DeviceSinkBuilder::open_default_sink()
-            })
-            .map_err(|e| PlaybackError::Audio(format!("output: {e}")))?;
-        let primary = rodio::Player::connect_new(device.mixer());
-        let outgoing = rodio::Player::connect_new(device.mixer());
+        let eight_d = crate::spatial::EightDControl::new();
+        let device = OutputSink::open(eight_d.clone(), Arc::clone(&stream_dead))?;
+        let primary = rodio::Player::connect_new(&device.mixer);
+        let outgoing = rodio::Player::connect_new(&device.mixer);
         // Drop crash leftovers from a previous run; enforce the file cap.
         crate::pcm_cache::sweep();
         Ok(Self {
@@ -1521,8 +1661,14 @@ impl NativeEngine {
             }),
             _device: device,
             volume: Mutex::new(1.0),
+            eight_d,
             stream_dead,
         })
+    }
+
+    /// Enable or bypass the output-stage 8D spatial effect.
+    pub fn set_8d_enabled(&self, enabled: bool) {
+        self.eight_d.set_enabled(enabled);
     }
 
     /// The output callback has stopped. Later `play` / `append` only edit

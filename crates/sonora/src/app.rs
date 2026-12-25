@@ -400,6 +400,10 @@ pub struct Settings {
     /// Missing from older settings files, so it defaults to Off.
     #[serde(default)]
     pub transition: shell::TransitionConfig,
+    /// Output-stage 8D spatial audio effect. Missing from older settings
+    /// files, so it stays off.
+    #[serde(default)]
+    pub eight_d: bool,
     pub volume: f32,
     // Auth
     pub advanced_auth: bool,
@@ -470,6 +474,7 @@ impl Default for Settings {
             loop_queue: false,
             shuffle: false,
             transition: shell::TransitionConfig::default(),
+            eight_d: false,
             volume: 80.0,
             advanced_auth: false,
             check_updates: true,

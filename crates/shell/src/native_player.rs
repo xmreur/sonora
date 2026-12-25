@@ -207,6 +207,8 @@ struct Inner {
     report: Mutex<PlayerReport>,
     /// Last requested output level (mirrored for the MPRIS bridge).
     volume: Mutex<f32>,
+    /// Output-stage 8D effect, persisted across engine rebuilds.
+    eight_d: Mutex<bool>,
     /// Track-change desktop notifications, opt-in via Settings.
     notify_enabled: Mutex<bool>,
     /// OS-media-key skip requests, consumed by the UI as queue jumps.
@@ -264,6 +266,7 @@ impl NativePlayer {
                 pipe_error: Mutex::new(None),
                 report: Mutex::new(PlayerReport::default()),
                 volume: Mutex::new(1.0),
+                eight_d: Mutex::new(false),
                 notify_enabled: Mutex::new(false),
                 os_next: Mutex::new(0),
                 os_prev: Mutex::new(0),
@@ -318,6 +321,19 @@ impl NativePlayer {
             .as_ref()
             .and_then(|i| i.volume.lock().ok().map(|g| *g))
             .unwrap_or(1.0)
+    }
+
+    /// Toggle the output-stage 8D spatial effect. Stored even before an
+    /// engine exists so the first play starts with the saved setting.
+    pub fn set_8d_enabled(&self, enabled: bool) -> Result<(), String> {
+        let inner = self.inner()?;
+        *inner.eight_d.lock().map_err(|e| e.to_string())? = enabled;
+        if let Ok(g) = inner.engine.lock() {
+            if let Some(e) = g.as_ref() {
+                e.set_8d_enabled(enabled);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_notifications(&self, enabled: bool) -> Result<bool, String> {
@@ -402,6 +418,8 @@ impl NativePlayer {
                     // starts at unity gain, so apply the stored level now.
                     let level = inner.volume.lock().map(|v| *v).unwrap_or(1.0);
                     let _ = e.set_volume(level);
+                    let eight_d = inner.eight_d.lock().map(|v| *v).unwrap_or(false);
+                    e.set_8d_enabled(eight_d);
                     *g = Some(e);
                     *inner.engine_error.lock().map_err(|e| e.to_string())? = None;
                 }
